@@ -27,12 +27,9 @@
     "@agent-relay/storage": "2.3.2",
     "@agent-relay/bridge": "2.3.2",
     "@agent-relay/utils": "2.3.2",
-    "@agent-relay/policy": "2.3.2",
-    "@agent-relay/memory": "2.3.2",
     "@agent-relay/resiliency": "2.3.2",
-    "@agent-relay/user-directory": "2.3.2",
     "@agent-relay/wrapper": "2.3.2",
-    "@agent-relay/telemetry": "2.3.2",
+    "zod": "^3.25.0",
     "ws": "^8.18.3",
     "pg": "^8.16.3",
     "uuid": "^10.0.0"

@@ -1,4 +1,4 @@
 /**
- * @deprecated Import from '@agent-relay/trajectory' instead.
+ * @deprecated Import from '@agent-relay/hooks' instead.
  */
-export * from '@agent-relay/trajectory';
+export * from '@agent-relay/hooks';

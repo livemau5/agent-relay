@@ -20,10 +20,10 @@ import {
   type MemoryAlert,
   type MemorySnapshot,
 } from '@agent-relay/resiliency';
+import { WebSocketMessageSchema, WorkspacesFileSchema } from '@agent-relay/protocol/schemas';
 import { Daemon } from './server.js';
 import { AgentSpawner } from '@agent-relay/bridge';
 import { getProjectPaths } from '@agent-relay/config';
-import { getCloudSync, createCloudPersistenceHandler } from './cloud-sync.js';
 import type {
   Workspace,
   Agent,
@@ -97,7 +97,7 @@ interface AgentHealthState {
   lastCpuAlertAt?: number;
 }
 
-const HEARTBEAT_INTERVAL_MS = 10_000;
+import { HEARTBEAT_INTERVAL_MS } from '@agent-relay/config/relay-config';
 const RESOURCE_ALERT_COOLDOWN_MS = 60_000;
 const parsedCpuThreshold = parseFloat(process.env.AGENT_CPU_ALERT_THRESHOLD || '300');
 const CPU_ALERT_THRESHOLD = Number.isFinite(parsedCpuThreshold) ? parsedCpuThreshold : 300;
@@ -570,14 +570,6 @@ export class Orchestrator extends EventEmitter {
         onClearSpawning: (name) => workspace.daemon?.clearSpawning(name),
       });
 
-      // Set up cloud persistence for session tracking (if cloud sync is enabled)
-      const cloudSync = getCloudSync();
-      if (cloudSync.isConnected()) {
-        const persistenceHandler = createCloudPersistenceHandler(cloudSync, workspace.cloudId);
-        workspace.spawner.setCloudPersistence(persistenceHandler);
-        logger.info('Cloud persistence enabled for workspace', { id: workspaceId });
-      }
-
       // Set up agent death notifications
       workspace.spawner.setOnAgentDeath((info) => {
         // Broadcast to dashboard via WebSocket
@@ -799,8 +791,13 @@ export class Orchestrator extends EventEmitter {
 
     ws.on('message', (data) => {
       try {
-        const msg = JSON.parse(data.toString());
-        this.handleWebSocketMessage(ws, session, msg);
+        const parsed = JSON.parse(data.toString());
+        const result = WebSocketMessageSchema.safeParse(parsed);
+        if (!result.success) {
+          logger.error('Invalid WebSocket message', { errors: result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ') });
+          return;
+        }
+        this.handleWebSocketMessage(ws, session, result.data as { type: string; data?: unknown });
       } catch (err) {
         logger.error('WebSocket message error', { error: String(err) });
       }
@@ -883,14 +880,20 @@ export class Orchestrator extends EventEmitter {
   private loadWorkspaces(): void {
     if (!fs.existsSync(this.workspacesFile)) return;
     try {
-      const data = JSON.parse(fs.readFileSync(this.workspacesFile, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(this.workspacesFile, 'utf8'));
+      const result = WorkspacesFileSchema.safeParse(parsed);
+      if (!result.success) {
+        logger.error('Invalid workspaces file', { errors: result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ') });
+        return;
+      }
+      const data = result.data;
       for (const w of data.workspaces || []) {
         this.workspaces.set(w.id, {
           ...w,
           createdAt: new Date(w.createdAt),
           lastActiveAt: new Date(w.lastActiveAt),
           status: 'inactive',
-        });
+        } as ManagedWorkspace);
       }
       this.activeWorkspaceId = data.activeWorkspaceId;
       logger.info('Loaded workspaces', { count: this.workspaces.size });

@@ -13,54 +13,23 @@ import { Router } from './router.js';
 import {
   PROTOCOL_VERSION,
   type Envelope,
-  type ShadowBindPayload,
-  type ShadowUnbindPayload,
-  type LogPayload,
-  type SendEnvelope,
   type AckPayload,
   type ErrorPayload,
-  type SpawnPayload,
-  type ReleasePayload,
-  type StatusResponsePayload,
-  type InboxPayload,
-  type InboxResponsePayload,
-  type MessagesQueryPayload,
-  type MessagesResponsePayload,
-  type ListAgentsPayload,
-  type ListAgentsResponsePayload,
-  type ListConnectedAgentsPayload,
-  type ListConnectedAgentsResponsePayload,
-  type RemoveAgentPayload,
-  type RemoveAgentResponsePayload,
-  type HealthPayload,
-  type HealthResponsePayload,
-  type MetricsPayload,
-  type MetricsResponsePayload,
   type AgentReadyPayload,
-  type SendInputPayload,
-  type SetModelPayload,
-  type ListWorkersPayload,
 } from '@agent-relay/protocol/types';
-import type { ChannelJoinPayload, ChannelLeavePayload, ChannelMessagePayload } from '@agent-relay/protocol/channels';
+import { ActiveDaemonMarkerSchema } from '@agent-relay/protocol/schemas';
 import { SpawnManager, type SpawnManagerConfig } from './spawn-manager.js';
 import { createStorageAdapter, type StorageAdapter, type StorageConfig, type StorageHealth } from '@agent-relay/storage/adapter';
 import { getProjectPaths, saveRuntimeConfig, clearRuntimeConfig } from '@agent-relay/config';
 import { AgentRegistry } from './agent-registry.js';
 import { daemonLog as log } from '@agent-relay/utils/logger';
-import { getCloudSync, type CloudSyncService, type RemoteAgent, type CrossMachineMessage, type AgentMetricsProvider } from './cloud-sync.js';
-import { getMemoryMonitor } from '@agent-relay/resiliency';
 import { generateId } from '@agent-relay/wrapper';
-import {
-  ConsensusIntegration,
-  createConsensusIntegration,
-  type ConsensusIntegrationConfig,
-} from './consensus-integration.js';
 import type { ChannelMembershipStore } from './channel-membership-store.js';
+import { handleMessage, type HandlerContext } from './server-handlers.js';
 import {
-  initTelemetry,
-  track,
-  shutdown as shutdownTelemetry,
-} from '@agent-relay/telemetry';
+  PROCESSING_STATE_INTERVAL_MS,
+  DEFAULT_SYNC_TIMEOUT_MS,
+} from '@agent-relay/config/relay-config';
 
 // Get version: prefer build-time injected version (for standalone binaries), fall back to package.json
 const DAEMON_VERSION: string = (() => {
@@ -84,12 +53,6 @@ export interface DaemonConfig extends ConnectionConfig {
   storageConfig?: StorageConfig;
   /** Directory for team data (agents.json, etc.) */
   teamDir?: string;
-  /** Enable cloud sync for cross-machine agent communication */
-  cloudSync?: boolean;
-  /** Cloud API URL (defaults to https://agent-relay.com) */
-  cloudUrl?: string;
-  /** Consensus mechanism for multi-agent decisions (enabled by default, set to false to disable) */
-  consensus?: boolean | Partial<ConsensusIntegrationConfig>;
   /** Enable protocol-based spawning via SPAWN/RELEASE messages */
   spawnManager?: boolean | Partial<SpawnManagerConfig>;
 }
@@ -120,11 +83,6 @@ export class Daemon {
   private storageInitialized = false;
   private registry?: AgentRegistry;
   private processingStateInterval?: NodeJS.Timeout;
-  private cloudSync?: CloudSyncService;
-  private remoteAgents: RemoteAgent[] = [];
-  private remoteUsers: RemoteAgent[] = [];
-  private consensus?: ConsensusIntegration;
-  private cloudSyncDebounceTimer?: NodeJS.Timeout;
   private spawnManager?: SpawnManager;
   private shuttingDown = false;
   private storageHealth?: StorageHealth;
@@ -137,8 +95,7 @@ export class Daemon {
   onLogOutput?: (agentName: string, data: string, timestamp: number) => void;
 
   /** Interval for writing processing state file (500ms for responsive UI) */
-  private static readonly PROCESSING_STATE_INTERVAL_MS = 500;
-  private static readonly DEFAULT_SYNC_TIMEOUT_MS = 30000;
+  // Timing constants imported from @agent-relay/config/relay-config
 
   constructor(config: Partial<DaemonConfig> = {}) {
     this.config = { ...DEFAULT_DAEMON_CONFIG, ...config };
@@ -277,8 +234,6 @@ export class Daemon {
   removeStaleAgent(agentName: string): boolean {
     const removed = this.router.forceRemoveAgent(agentName);
     if (removed) {
-      // Notify cloud sync about agent removal
-      this.notifyCloudSync();
       // Update connected-agents.json to reflect the removal
       this.writeConnectedAgentsFile();
       log.info('Removed stale agent from router', { agentName });
@@ -327,11 +282,6 @@ export class Daemon {
       storage: this.storage,
       registry: this.registry,
       onProcessingStateChange: () => this.writeProcessingStateFile(),
-      crossMachineHandler: {
-        sendCrossMachineMessage: this.sendCrossMachineMessage.bind(this),
-        isRemoteAgent: this.isRemoteAgent.bind(this),
-        isRemoteUser: this.isRemoteUser.bind(this),
-      },
       channelMembershipStore,
     });
 
@@ -346,7 +296,7 @@ export class Daemon {
         projectRoot,
         socketPath: this.config.socketPath,
         ...spawnConfig,
-        // Track spawn count for telemetry
+        // Track spawn count
         onAgentSpawn: () => {
           this.agentSpawnCount++;
         },
@@ -374,16 +324,6 @@ export class Daemon {
       log.info('SpawnManager initialized with spawn tracking callbacks');
     }
 
-    // Initialize consensus (enabled by default, can be disabled with consensus: false)
-    if (this.config.consensus !== false) {
-      const consensusConfig = typeof this.config.consensus === 'object'
-        ? this.config.consensus
-        : {};
-
-      this.consensus = createConsensusIntegration(this.router, consensusConfig);
-      log.info('Consensus mechanism enabled');
-    }
-
     this.storageInitialized = true;
   }
 
@@ -393,8 +333,6 @@ export class Daemon {
   async start(): Promise<void> {
     if (this.running) return;
 
-    // Initialize telemetry (don't show notice - CLI handles that)
-    initTelemetry({ showNotice: false });
     this.startTime = Date.now();
     this.agentSpawnCount = 0;
 
@@ -428,9 +366,6 @@ export class Daemon {
 
     // Restore channel memberships from persisted storage (cloud DB or SQLite)
     await this.router.restoreChannelMemberships();
-
-    // Initialize cloud sync if configured
-    await this.initCloudSync();
 
     // Clean up stale socket (symlinks, sockets OK — refuse regular files)
     // Use lstatSync directly to detect broken symlinks (existsSync follows
@@ -559,8 +494,9 @@ export class Daemon {
         // Create the symlink: legacy path -> workspace path
         fs.symlinkSync(inboxPath, legacyInboxPath);
         log.info('Created inbox symlink', { from: legacyInboxPath, to: inboxPath });
-      } catch (err: any) {
-        log.error('Failed to set up inbox symlink', { error: err.message });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log.error('Failed to set up inbox symlink', { error: msg });
         // Fall back to creating legacy directory directly
         try {
           if (!fs.existsSync(legacyInboxPath)) {
@@ -576,8 +512,9 @@ export class Daemon {
         if (!fs.existsSync(legacyInboxPath)) {
           fs.mkdirSync(legacyInboxPath, { recursive: true });
         }
-      } catch (err: any) {
-        log.error('Failed to create inbox directory', { error: err.message });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log.error('Failed to create inbox directory', { error: msg });
       }
     }
 
@@ -592,7 +529,7 @@ export class Daemon {
         // Start periodic processing state updates for dashboard
         this.processingStateInterval = setInterval(() => {
           this.writeProcessingStateFile();
-        }, Daemon.PROCESSING_STATE_INTERVAL_MS);
+        }, PROCESSING_STATE_INTERVAL_MS);
 
         // Write active daemon marker for cross-cwd discovery
         try {
@@ -616,376 +553,12 @@ export class Daemon {
           log.warn('Failed to write active daemon marker', { error: String(err) });
         }
 
-        // Track daemon start
-        track('daemon_start', {});
-
         log.info('Listening', { socketPath: this.config.socketPath });
         resolve();
       });
     });
   }
 
-  /**
-   * Initialize cloud sync service for cross-machine agent communication.
-   */
-  private async initCloudSync(): Promise<void> {
-    // Check for cloud config file OR environment variables
-    const dataDir = process.env.AGENT_RELAY_DATA_DIR ||
-      path.join(os.homedir(), '.local', 'share', 'agent-relay');
-    const configPath = path.join(dataDir, 'cloud-config.json');
-
-    const hasConfigFile = fs.existsSync(configPath);
-    const hasEnvApiKey = !!process.env.AGENT_RELAY_API_KEY;
-
-    // Allow cloud sync if config file exists OR API key is set via env var
-    // This enables cloud-hosted workspaces (Fly.io) to sync messages without a config file
-    if (!hasConfigFile && !hasEnvApiKey) {
-      log.info('Cloud sync disabled (not linked to cloud)');
-      return;
-    }
-
-    try {
-      let apiKey: string | undefined;
-      let cloudUrl: string | undefined;
-
-      if (hasConfigFile) {
-        // Use config file (local daemons linked via CLI)
-        const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-        apiKey = config.apiKey;
-        cloudUrl = config.cloudUrl;
-      } else {
-        // Use env vars (cloud-hosted workspaces like Fly.io)
-        apiKey = process.env.AGENT_RELAY_API_KEY;
-        // CLOUD_API_URL is set by Fly.io provisioner, AGENT_RELAY_CLOUD_URL is the standard
-        cloudUrl = process.env.AGENT_RELAY_CLOUD_URL || process.env.CLOUD_API_URL;
-        log.info('Using environment variables for cloud sync', { hasApiKey: !!apiKey, hasCloudUrl: !!cloudUrl });
-      }
-
-      // Get project root for workspace detection via git remote
-      const projectPaths = getProjectPaths();
-
-      this.cloudSync = getCloudSync({
-        apiKey,
-        cloudUrl: cloudUrl || this.config.cloudUrl,
-        enabled: this.config.cloudSync !== false,
-        projectDirectory: projectPaths.projectRoot,
-      });
-
-      // Listen for remote agent updates
-      this.cloudSync.on('remote-agents-updated', (agents: RemoteAgent[]) => {
-        this.remoteAgents = agents;
-        log.info('Remote agents updated', { count: agents.length });
-        this.writeRemoteAgentsFile();
-      });
-
-      // Listen for remote user updates (humans connected via cloud dashboard)
-      this.cloudSync.on('remote-users-updated', (users: RemoteAgent[]) => {
-        this.remoteUsers = users;
-        log.info('Remote users updated', { count: users.length });
-        this.writeRemoteUsersFile();
-      });
-
-      // Listen for cross-machine messages
-      this.cloudSync.on('cross-machine-message', (msg: CrossMachineMessage) => {
-        this.handleCrossMachineMessage(msg);
-      });
-
-      // Listen for cloud commands (e.g., credential refresh)
-      this.cloudSync.on('command', (cmd: { type: string; payload: unknown }) => {
-        log.info('Cloud command received', { type: cmd.type });
-        // Handle commands like credential updates, config changes, etc.
-      });
-
-      await this.cloudSync.start();
-
-      // Set storage adapter for message sync to cloud
-      if (this.storage) {
-        this.cloudSync.setStorage(this.storage);
-      }
-
-      // Set metrics provider for agent metrics sync to cloud
-      // Uses the singleton memory monitor from @agent-relay/resiliency
-      const memoryMonitor = getMemoryMonitor();
-      const metricsProvider: AgentMetricsProvider = {
-        getAll: () => {
-          return memoryMonitor.getAll().map(m => ({
-            name: m.name,
-            pid: m.pid,
-            status: m.alertLevel === 'normal' ? 'running' : m.alertLevel,
-            rssBytes: m.current.rssBytes,
-            heapUsedBytes: m.current.heapUsedBytes,
-            heapTotalBytes: m.current.heapTotalBytes,
-            cpuPercent: m.current.cpuPercent,
-            trend: m.trend,
-            trendRatePerMinute: m.trendRatePerMinute,
-            alertLevel: m.alertLevel,
-            highWatermark: m.highWatermark,
-            averageRss: m.averageRss,
-            uptimeMs: m.uptimeMs,
-            startedAt: m.startedAt,
-          }));
-        },
-      };
-      this.cloudSync.setMetricsProvider(metricsProvider);
-
-      log.info('Cloud sync enabled');
-    } catch (err) {
-      log.error('Failed to initialize cloud sync', { error: String(err) });
-    }
-  }
-
-  /**
-   * Write remote agents to file for dashboard consumption.
-   */
-  private writeRemoteAgentsFile(): void {
-    try {
-      const targetPath = path.join(
-        this.config.teamDir ?? path.dirname(this.config.socketPath),
-        'remote-agents.json'
-      );
-      const data = JSON.stringify({
-        agents: this.remoteAgents,
-        updatedAt: Date.now(),
-      }, null, 2);
-      const tempPath = `${targetPath}.tmp`;
-      fs.writeFileSync(tempPath, data, 'utf-8');
-      fs.renameSync(tempPath, targetPath);
-    } catch (err) {
-      log.error('Failed to write remote-agents.json', { error: String(err) });
-    }
-  }
-
-  /**
-   * Write remote users to file for dashboard consumption.
-   * Remote users are humans connected via the cloud dashboard.
-   */
-  private writeRemoteUsersFile(): void {
-    try {
-      const targetPath = path.join(
-        this.config.teamDir ?? path.dirname(this.config.socketPath),
-        'remote-users.json'
-      );
-      const data = JSON.stringify({
-        users: this.remoteUsers,
-        updatedAt: Date.now(),
-      }, null, 2);
-      const tempPath = `${targetPath}.tmp`;
-      fs.writeFileSync(tempPath, data, 'utf-8');
-      fs.renameSync(tempPath, targetPath);
-    } catch (err) {
-      log.error('Failed to write remote-users.json', { error: String(err) });
-    }
-  }
-
-  /**
-   * Handle incoming message from another machine via cloud.
-   */
-  private handleCrossMachineMessage(msg: CrossMachineMessage): void {
-    log.info('Cross-machine message received', {
-      from: `${msg.from.daemonName}:${msg.from.agent}`,
-      to: msg.to,
-    });
-
-    // Handle spawn commands from cloud
-    if (msg.to === '__spawner__' && msg.metadata?.type === 'spawn_command') {
-      this.handleCloudSpawnCommand(msg);
-      return;
-    }
-
-    // Find local agent
-    const targetConnection = Array.from(this.connections).find(
-      c => c.agentName === msg.to
-    );
-
-    if (!targetConnection) {
-      log.warn('Target agent not found locally', { agent: msg.to });
-      return;
-    }
-
-    // Inject message to local agent
-    const envelope: SendEnvelope = {
-      v: 1,
-      type: 'SEND',
-      id: generateId(),
-      ts: Date.now(),
-      from: `${msg.from.daemonName}:${msg.from.agent}`,
-      to: msg.to,
-      payload: {
-        kind: 'message',
-        body: msg.content,
-        data: {
-          _crossMachine: true,
-          _fromDaemon: msg.from.daemonId,
-          _fromDaemonName: msg.from.daemonName,
-          ...msg.metadata,
-        },
-      },
-    };
-
-    this.router.route(targetConnection, envelope);
-  }
-
-  /**
-   * Handle a spawn command received from the cloud (e.g., Slack orchestrator).
-   * Parses the spawn_agent command and uses SpawnManager to spawn the agent locally.
-   */
-  private async handleCloudSpawnCommand(msg: CrossMachineMessage): Promise<void> {
-    if (!this.spawnManager) {
-      log.warn('Cannot handle cloud spawn command: SpawnManager not enabled');
-      return;
-    }
-
-    try {
-      const command = JSON.parse(msg.content) as {
-        type: string;
-        agentName: string;
-        cli: string;
-        task?: string;
-        metadata?: Record<string, unknown>;
-      };
-
-      if (command.type !== 'spawn_agent') {
-        log.warn('Unknown cloud spawn command type', { type: command.type });
-        return;
-      }
-
-      log.info('Spawning agent from cloud command', {
-        name: command.agentName,
-        cli: command.cli,
-        source: msg.from.agent,
-      });
-
-      const spawner = this.spawnManager.getSpawner();
-      const result = await spawner.spawn({
-        name: command.agentName,
-        cli: command.cli,
-        task: command.task || 'You were spawned by the cloud orchestrator. Check your inbox for messages.',
-        spawnerName: msg.from.agent,
-      });
-
-      if (result.success) {
-        log.info('Cloud-spawned agent started', {
-          name: command.agentName,
-          pid: result.pid,
-        });
-      } else {
-        log.error('Cloud spawn failed', {
-          name: command.agentName,
-          error: result.error,
-        });
-      }
-    } catch (err: unknown) {
-      const error = err instanceof Error ? err.message : String(err);
-      log.error('Failed to parse cloud spawn command', { error });
-    }
-  }
-
-  /**
-   * Send message to agent on another machine via cloud.
-   */
-  async sendCrossMachineMessage(
-    targetDaemonId: string,
-    targetAgent: string,
-    fromAgent: string,
-    content: string,
-    metadata?: Record<string, unknown>
-  ): Promise<boolean> {
-    if (!this.cloudSync?.isConnected()) {
-      log.warn('Cannot send cross-machine message: not connected to cloud');
-      return false;
-    }
-
-    try {
-      await this.cloudSync.sendCrossMachineMessage(
-        targetDaemonId,
-        targetAgent,
-        fromAgent,
-        content,
-        metadata
-      );
-      return true;
-    } catch (err) {
-      log.error('Failed to send cross-machine message', { error: String(err) });
-      return false;
-    }
-  }
-
-  /**
-   * Get list of remote agents (from other machines).
-   */
-  getRemoteAgents(): RemoteAgent[] {
-    return this.remoteAgents;
-  }
-
-  /**
-   * Check if an agent is on a remote machine.
-   */
-  isRemoteAgent(agentName: string): RemoteAgent | undefined {
-    return this.remoteAgents.find(a => a.name === agentName);
-  }
-
-  /**
-   * Check if a user is on a remote machine (connected via cloud dashboard).
-   */
-  isRemoteUser(userName: string): RemoteAgent | undefined {
-    return this.remoteUsers.find(u => u.name === userName);
-  }
-
-  /**
-   * Notify cloud sync about local agent changes.
-   * Debounced to prevent flooding the cloud API with rapid connect/disconnect events.
-   */
-  private notifyCloudSync(): void {
-    if (!this.cloudSync?.isConnected()) return;
-
-    // Debounce: clear any pending sync and schedule a new one
-    if (this.cloudSyncDebounceTimer) {
-      clearTimeout(this.cloudSyncDebounceTimer);
-    }
-
-    this.cloudSyncDebounceTimer = setTimeout(() => {
-      this.cloudSyncDebounceTimer = undefined;
-      this.doCloudSync();
-    }, 1000); // 1 second debounce
-  }
-
-  /**
-   * Actually perform the cloud sync (called after debounce).
-   */
-  private doCloudSync(): void {
-    if (!this.cloudSync?.isConnected()) return;
-
-    // Get AI agents (exclude internal ones like Dashboard)
-    const aiAgents = Array.from(this.connections)
-      .filter(c => {
-        if (!c.agentName) return false;
-        if (c.entityType === 'user') return false;
-        if (this.isInternalAgent(c.agentName)) return false;
-        return true;
-      })
-      .map(c => ({
-        name: c.agentName!,
-        status: 'online',
-        isHuman: false,
-      }));
-
-    // Get human users (entityType === 'user', exclude Dashboard)
-    const humanUsers = Array.from(this.connections)
-      .filter(c => {
-        if (!c.agentName) return false;
-        if (c.entityType !== 'user') return false;
-        if (this.isInternalAgent(c.agentName)) return false;
-        return true;
-      })
-      .map(c => ({
-        name: c.agentName!,
-        status: 'online',
-        isHuman: true,
-        avatarUrl: c.avatarUrl,
-      }));
-
-    this.cloudSync.updateAgents([...aiAgents, ...humanUsers]);
-  }
 
   /**
    * Check if an agent is internal (should be hidden from cloud sync and listings).
@@ -1004,30 +577,6 @@ export class Daemon {
 
     // Mark as shutting down to prevent race conditions with state file writes
     this.shuttingDown = true;
-
-    // Track daemon stop
-    const uptimeSeconds = this.startTime
-      ? Math.floor((Date.now() - this.startTime) / 1000)
-      : 0;
-    track('daemon_stop', {
-      uptime_seconds: uptimeSeconds,
-      agent_spawn_count: this.agentSpawnCount,
-    });
-
-    // Shutdown telemetry (flush pending events)
-    await shutdownTelemetry();
-
-    // Stop cloud sync
-    if (this.cloudSync) {
-      this.cloudSync.stop();
-      this.cloudSync = undefined;
-    }
-
-    // Clear cloud sync debounce timer
-    if (this.cloudSyncDebounceTimer) {
-      clearTimeout(this.cloudSyncDebounceTimer);
-      this.cloudSyncDebounceTimer = undefined;
-    }
 
     // Stop processing state updates
     if (this.processingStateInterval) {
@@ -1062,8 +611,9 @@ export class Daemon {
         try {
           const markerPath = path.join(os.homedir(), '.agent-relay', 'active-daemon.json');
           if (fs.existsSync(markerPath)) {
-            const marker = JSON.parse(fs.readFileSync(markerPath, 'utf-8'));
-            if (marker.pid === process.pid) {
+            const parsed = JSON.parse(fs.readFileSync(markerPath, 'utf-8'));
+            const markerResult = ActiveDaemonMarkerSchema.safeParse(parsed);
+            if (markerResult.success && markerResult.data.pid === process.pid) {
               fs.unlinkSync(markerPath);
             }
           }
@@ -1117,7 +667,7 @@ export class Daemon {
     this.connections.add(connection);
 
     connection.onMessage = (envelope: Envelope) => {
-      this.handleMessage(connection, envelope);
+      this.handleMessageDispatch(connection, envelope);
     };
 
     connection.onAck = (envelope) => {
@@ -1199,9 +749,6 @@ export class Daemon {
         });
       }
 
-      // Notify cloud sync about agent changes
-      this.notifyCloudSync();
-
       // Update connected agents file for CLI
       this.writeConnectedAgentsFile();
 
@@ -1227,9 +774,6 @@ export class Daemon {
         this.storage.endSession(connection.sessionId, { closedBy: 'disconnect' })
           .catch(err => log.error('Failed to record session end', { error: String(err) }));
       }
-
-      // Notify cloud sync about agent changes
-      this.notifyCloudSync();
 
       // Update connected agents file for CLI
       this.writeConnectedAgentsFile();
@@ -1257,612 +801,33 @@ export class Daemon {
   }
 
   /**
-   * Handle incoming message from a connection.
+   * Build the handler context for message dispatch.
    */
-  private handleMessage(connection: Connection, envelope: Envelope): void {
-    switch (envelope.type) {
-      case 'SEND': {
-        const sendEnvelope = envelope as SendEnvelope;
-
-        const membershipUpdate = (sendEnvelope.payload.data as { _channelMembershipUpdate?: { channel?: string; member?: string; action?: 'join' | 'leave' | 'invite' } })?._channelMembershipUpdate;
-        if (membershipUpdate && sendEnvelope.to === '_router') {
-          this.router.handleMembershipUpdate({
-            channel: membershipUpdate.channel ?? '',
-            member: membershipUpdate.member ?? '',
-            action: membershipUpdate.action ?? 'join',
-          });
-          return;
-        }
-
-        // Check for consensus commands (messages to _consensus)
-        if (this.consensus?.enabled && sendEnvelope.to === '_consensus') {
-          const from = connection.agentName ?? 'unknown';
-          const result = this.consensus.processIncomingMessage(from, sendEnvelope.payload.body);
-
-          if (result.isConsensusCommand) {
-            log.info(`Consensus ${result.type} from ${from}`, {
-              success: result.result?.success,
-              proposalId: result.result?.proposal?.id,
-            });
-            // Don't route consensus commands to the router
-            return;
-          }
-        }
-
-        const syncMeta = sendEnvelope.payload_meta?.sync;
-        if (syncMeta?.blocking) {
-          if (!syncMeta.correlationId) {
-            this.sendErrorEnvelope(connection, 'Missing sync correlationId for blocking SEND');
-            return;
-          }
-          const registered = this.registerPendingAck(connection, syncMeta.correlationId, syncMeta.timeoutMs);
-          if (!registered) {
-            return;
-          }
-        }
-
-        this.router.route(connection, sendEnvelope);
-        break;
-      }
-
-      case 'SUBSCRIBE':
-        if (connection.agentName && envelope.topic) {
-          this.router.subscribe(connection.agentName, envelope.topic);
-        }
-        break;
-
-      case 'UNSUBSCRIBE':
-        if (connection.agentName && envelope.topic) {
-          this.router.unsubscribe(connection.agentName, envelope.topic);
-        }
-        break;
-
-      case 'SHADOW_BIND':
-        if (connection.agentName) {
-          const payload = envelope.payload as ShadowBindPayload;
-          this.router.bindShadow(connection.agentName, payload.primaryAgent, {
-            speakOn: payload.speakOn,
-            receiveIncoming: payload.receiveIncoming,
-            receiveOutgoing: payload.receiveOutgoing,
-          });
-        }
-        break;
-
-      case 'SHADOW_UNBIND':
-        if (connection.agentName) {
-          const payload = envelope.payload as ShadowUnbindPayload;
-          // Verify the shadow is actually bound to the specified primary
-          const currentPrimary = this.router.getPrimaryForShadow(connection.agentName);
-          if (currentPrimary === payload.primaryAgent) {
-            this.router.unbindShadow(connection.agentName);
-          }
-        }
-        break;
-
-      case 'LOG':
-        // Handle log output from daemon-connected agents
-        if (connection.agentName) {
-          const payload = envelope.payload as LogPayload;
-          const timestamp = payload.timestamp ?? envelope.ts;
-          // Forward to dashboard via callback
-          if (this.onLogOutput) {
-            this.onLogOutput(connection.agentName, payload.data, timestamp);
-          }
-        }
-        break;
-
-      // Channel messaging handlers
-      case 'CHANNEL_JOIN': {
-        const channelEnvelope = envelope as Envelope<ChannelJoinPayload>;
-        log.info(`Channel join: ${connection.agentName} -> ${channelEnvelope.payload.channel}`);
-        this.router.handleChannelJoin(connection, channelEnvelope);
-        break;
-      }
-
-      case 'CHANNEL_LEAVE': {
-        const channelEnvelope = envelope as Envelope<ChannelLeavePayload>;
-        log.info(`Channel leave: ${connection.agentName} <- ${channelEnvelope.payload.channel}`);
-        this.router.handleChannelLeave(connection, channelEnvelope);
-        break;
-      }
-
-      case 'CHANNEL_MESSAGE': {
-        const channelEnvelope = envelope as Envelope<ChannelMessagePayload>;
-        log.info(`CHANNEL_MESSAGE received: from=${connection.agentName} channel=${channelEnvelope.payload.channel}`);
-        this.router.routeChannelMessage(connection, channelEnvelope);
-        break;
-      }
-
-      // Spawn/release handlers (protocol-based agent spawning)
-      case 'SPAWN': {
-        if (!this.spawnManager) {
-          this.sendErrorEnvelope(connection, 'SpawnManager not enabled. Configure spawnManager: true in daemon config.');
-          break;
-        }
-        const spawnEnvelope = envelope as Envelope<SpawnPayload>;
-        log.info(`SPAWN request: from=${connection.agentName} agent=${spawnEnvelope.payload.name} cli=${spawnEnvelope.payload.cli}`);
-        this.spawnManager.handleSpawn(connection, spawnEnvelope);
-        break;
-      }
-
-      case 'RELEASE': {
-        if (!this.spawnManager) {
-          this.sendErrorEnvelope(connection, 'SpawnManager not enabled. Configure spawnManager: true in daemon config.');
-          break;
-        }
-        const releaseEnvelope = envelope as Envelope<ReleasePayload>;
-        log.info(`RELEASE request: from=${connection.agentName} agent=${releaseEnvelope.payload.name}`);
-        this.spawnManager.handleRelease(connection, releaseEnvelope);
-        break;
-      }
-
-      case 'SEND_INPUT': {
-        if (!this.spawnManager) {
-          this.sendErrorEnvelope(connection, 'SpawnManager not enabled. Configure spawnManager: true in daemon config.');
-          break;
-        }
-        const sendInputEnvelope = envelope as Envelope<SendInputPayload>;
-        log.info(`SEND_INPUT request: from=${connection.agentName} agent=${sendInputEnvelope.payload.name}`);
-        this.spawnManager.handleSendInput(connection, sendInputEnvelope);
-        break;
-      }
-
-      case 'SET_MODEL': {
-        if (!this.spawnManager) {
-          this.sendErrorEnvelope(connection, 'SpawnManager not enabled. Configure spawnManager: true in daemon config.');
-          break;
-        }
-        const setModelEnvelope = envelope as Envelope<SetModelPayload>;
-        log.info(`SET_MODEL request: from=${connection.agentName} agent=${setModelEnvelope.payload.name} model=${setModelEnvelope.payload.model}`);
-        this.spawnManager.handleSetModel(connection, setModelEnvelope);
-        break;
-      }
-
-      case 'LIST_WORKERS': {
-        if (!this.spawnManager) {
-          this.sendErrorEnvelope(connection, 'SpawnManager not enabled. Configure spawnManager: true in daemon config.');
-          break;
-        }
-        const listWorkersEnvelope = envelope as Envelope<ListWorkersPayload>;
-        log.info(`LIST_WORKERS request: from=${connection.agentName}`);
-        this.spawnManager.handleListWorkers(connection, listWorkersEnvelope);
-        break;
-      }
-
-      // Query handlers (MCP/client requests)
-      case 'STATUS': {
-        const uptimeMs = this.startTime ? Date.now() - this.startTime : 0;
-        const sendStatus = async (): Promise<void> => {
-          let storageHealth: StorageHealth | undefined;
-          if (this.storage?.healthCheck) {
-            try {
-              storageHealth = await this.storage.healthCheck();
-              this.storageHealth = storageHealth;
-            } catch (err) {
-              log.warn('STATUS: storage health check failed', { error: String(err) });
-              storageHealth = this.storageHealth;
-            }
-          }
-
-          const response: Envelope<StatusResponsePayload> = {
-            v: PROTOCOL_VERSION,
-            type: 'STATUS_RESPONSE',
-            id: envelope.id,
-            ts: Date.now(),
-            payload: {
-              version: DAEMON_VERSION,
-              uptime: uptimeMs,
-              cloudConnected: this.cloudSync?.isConnected() ?? false,
-              agentCount: this.router.connectionCount,
-              storage: storageHealth,
-            },
-          };
-          connection.send(response);
-        };
-
-        sendStatus().catch(err => {
-          log.error('Failed to send STATUS response', { error: String(err) });
-        });
-        break;
-      }
-
-      case 'INBOX': {
-        const inboxPayload = envelope.payload as InboxPayload;
-        const agentName = inboxPayload.agent || connection.agentName;
-
-        // Get messages from storage
-        const getInboxMessages = async () => {
-          if (!this.storage?.getMessages) {
-            return [];
-          }
-          try {
-            // If channel is specified, get channel messages; otherwise get DMs to agent
-            const toFilter = inboxPayload.channel || agentName;
-            const messages = await this.storage.getMessages({
-              to: toFilter,
-              from: inboxPayload.from,
-              limit: inboxPayload.limit || 50,
-              unreadOnly: inboxPayload.unreadOnly,
-            });
-            return messages.map(m => ({
-              id: m.id,
-              from: m.from,
-              body: m.body,
-              channel: (m.data as { channel?: string })?.channel,
-              thread: m.thread,
-              timestamp: m.ts,
-            }));
-          } catch {
-            return [];
-          }
-        };
-
-        getInboxMessages().then(messages => {
-          const response: Envelope<InboxResponsePayload> = {
-            v: PROTOCOL_VERSION,
-            type: 'INBOX_RESPONSE',
-            id: envelope.id,
-            ts: Date.now(),
-            payload: { messages },
-          };
-          connection.send(response);
-        }).catch(err => {
-          this.sendErrorEnvelope(connection, `Failed to get inbox: ${err.message}`);
-        });
-        break;
-      }
-
-      case 'MESSAGES_QUERY': {
-        // Query all messages (used by dashboard) - not filtered by recipient
-        const queryPayload = envelope.payload as MessagesQueryPayload;
-
-        const getMessages = async () => {
-          if (!this.storage?.getMessages) {
-            return [];
-          }
-          try {
-            const messages = await this.storage.getMessages({
-              limit: queryPayload.limit || 100,
-              sinceTs: queryPayload.sinceTs,
-              from: queryPayload.from,
-              to: queryPayload.to,
-              thread: queryPayload.thread,
-              order: queryPayload.order || 'desc',
-            });
-            return messages.map(m => ({
-              id: m.id,
-              from: m.from,
-              to: m.to,
-              body: m.body,
-              channel: (m.data as { channel?: string })?.channel,
-              thread: m.thread,
-              timestamp: m.ts,
-              status: m.status,
-              isBroadcast: m.is_broadcast,
-              replyCount: m.replyCount,
-              data: m.data,
-            }));
-          } catch {
-            return [];
-          }
-        };
-
-        getMessages().then(messages => {
-          const response: Envelope<MessagesResponsePayload> = {
-            v: PROTOCOL_VERSION,
-            type: 'MESSAGES_RESPONSE',
-            id: envelope.id,
-            ts: Date.now(),
-            payload: { messages },
-          };
-          connection.send(response);
-        }).catch(err => {
-          this.sendErrorEnvelope(connection, `Failed to get messages: ${err.message}`);
-        });
-        break;
-      }
-
-      case 'LIST_AGENTS': {
-        const listPayload = envelope.payload as ListAgentsPayload;
-
-        // Get connected agents from router
-        const connectedAgents = this.router.getAgents();
-
-        // Get all agents from registry for metadata lookup
-        const registryAgents = this.registry?.getAgents() ?? [];
-        const registryMap = new Map(registryAgents.map(a => [a.name, a]));
-
-        // Get active workers from spawn manager for PID lookup
-        const activeWorkers = this.spawnManager?.getActiveWorkers() ?? [];
-        const workerMap = new Map(activeWorkers.map(w => [w.name, w]));
-
-        // Build agent list from connected agents
-        const agents = connectedAgents
-          .filter(name => !this.isInternalAgent(name))
-          .map(name => {
-            const registryAgent = registryMap.get(name);
-            const conn = this.router.getConnection(name);
-            const worker = workerMap.get(name);
-            return {
-              name,
-              cli: conn?.cli ?? registryAgent?.cli,
-              idle: false, // Connected agents are not idle
-              parent: worker?.spawnerName,
-              team: conn?.team ?? worker?.team,
-              pid: worker?.pid,
-            };
-          });
-
-        // Optionally include idle agents from registry
-        if (listPayload.includeIdle && this.registry) {
-          for (const agent of registryAgents) {
-            if (!connectedAgents.includes(agent.name) && !this.isInternalAgent(agent.name)) {
-              agents.push({
-                name: agent.name,
-                cli: agent.cli,
-                idle: true,
-                parent: undefined,
-                team: agent.team,
-                pid: undefined,
-              });
-            }
-          }
-        }
-
-        const response: Envelope<ListAgentsResponsePayload> = {
-          v: PROTOCOL_VERSION,
-          type: 'LIST_AGENTS_RESPONSE',
-          id: envelope.id,
-          ts: Date.now(),
-          payload: { agents },
-        };
-        connection.send(response);
-        break;
-      }
-
-      case 'LIST_CONNECTED_AGENTS': {
-        // Returns only currently connected agents (not historical/registered agents)
-        const connectedAgentNames = this.router.getAgents();
-        const registryAgents = this.registry?.getAgents() ?? [];
-        const registryMap = new Map(registryAgents.map(a => [a.name, a]));
-
-        // Get active workers from spawn manager for PID lookup
-        const workers = this.spawnManager?.getActiveWorkers() ?? [];
-        const workersByName = new Map(workers.map(w => [w.name, w]));
-
-        const agents = connectedAgentNames
-          .filter(name => !this.isInternalAgent(name))
-          .map(name => {
-            const registryAgent = registryMap.get(name);
-            const conn = this.router.getConnection(name);
-            const worker = workersByName.get(name);
-            return {
-              name,
-              cli: conn?.cli ?? registryAgent?.cli,
-              idle: false,
-              parent: worker?.spawnerName,
-              team: conn?.team ?? worker?.team,
-              pid: worker?.pid,
-            };
-          });
-
-        const connectedResponse: Envelope<ListConnectedAgentsResponsePayload> = {
-          v: PROTOCOL_VERSION,
-          type: 'LIST_CONNECTED_AGENTS_RESPONSE',
-          id: envelope.id,
-          ts: Date.now(),
-          payload: { agents },
-        };
-        connection.send(connectedResponse);
-        break;
-      }
-
-      case 'REMOVE_AGENT': {
-        const removePayload = envelope.payload as RemoveAgentPayload;
-        const agentName = removePayload.name;
-
-        // Validate agent name
-        if (!agentName || typeof agentName !== 'string' || agentName.length === 0) {
-          const errorResponse: Envelope<RemoveAgentResponsePayload> = {
-            v: PROTOCOL_VERSION,
-            type: 'REMOVE_AGENT_RESPONSE',
-            id: envelope.id,
-            ts: Date.now(),
-            payload: { success: false, removed: false, message: 'Invalid agent name: name is required' },
-          };
-          connection.send(errorResponse);
-          break;
-        }
-
-        if (agentName.length > 128) {
-          const errorResponse: Envelope<RemoveAgentResponsePayload> = {
-            v: PROTOCOL_VERSION,
-            type: 'REMOVE_AGENT_RESPONSE',
-            id: envelope.id,
-            ts: Date.now(),
-            payload: { success: false, removed: false, message: 'Invalid agent name: exceeds 128 characters' },
-          };
-          connection.send(errorResponse);
-          break;
-        }
-
-        const doRemove = async (): Promise<{ removed: boolean; message: string }> => {
-          let removed = false;
-          let message = '';
-
-          // Remove from registry (agents.json)
-          if (this.registry) {
-            const wasInRegistry = this.registry.getAgents().some(a => a.name === agentName);
-            if (wasInRegistry) {
-              this.registry.remove(agentName);
-              removed = true;
-              message = `Removed ${agentName} from registry`;
-            }
-          }
-
-          // Remove from storage (sessions table) if storage is available
-          if (this.storage?.removeAgent) {
-            await this.storage.removeAgent(agentName);
-            if (!removed) {
-              removed = true;
-              message = `Removed ${agentName} from storage`;
-            } else {
-              message += ' and storage';
-            }
-          }
-
-          // Optionally remove messages
-          if (removePayload.removeMessages && this.storage?.removeMessagesForAgent) {
-            await this.storage.removeMessagesForAgent(agentName);
-            message += ' (including messages)';
-          }
-
-          // Force remove from router if still connected (shouldn't be, but just in case)
-          if (this.router.forceRemoveAgent(agentName)) {
-            message += ', disconnected from router';
-            // Notify cloud sync and update connected-agents.json
-            this.notifyCloudSync();
-            this.writeConnectedAgentsFile();
-          }
-
-          if (!removed) {
-            message = `Agent ${agentName} not found in registry or storage`;
-          }
-
-          return { removed, message };
-        };
-
-        doRemove().then(({ removed, message }) => {
-          const removeResponse: Envelope<RemoveAgentResponsePayload> = {
-            v: PROTOCOL_VERSION,
-            type: 'REMOVE_AGENT_RESPONSE',
-            id: envelope.id,
-            ts: Date.now(),
-            payload: { success: removed, removed, message },
-          };
-          connection.send(removeResponse);
-        }).catch(err => {
-          const removeResponse: Envelope<RemoveAgentResponsePayload> = {
-            v: PROTOCOL_VERSION,
-            type: 'REMOVE_AGENT_RESPONSE',
-            id: envelope.id,
-            ts: Date.now(),
-            payload: { success: false, removed: false, message: `Error: ${(err as Error).message}` },
-          };
-          connection.send(removeResponse);
-        });
-        break;
-      }
-
-      case 'HEALTH': {
-        const healthPayload = envelope.payload as HealthPayload;
-
-        // Compute health based on available data
-        const connectedAgents = this.router.getAgents();
-        const registryAgents = this.registry?.getAgents() ?? [];
-        const agentCount = connectedAgents.filter(n => !this.isInternalAgent(n)).length;
-
-        // Basic health computation
-        const issues: Array<{ severity: string; message: string }> = [];
-        const recommendations: string[] = [];
-        let healthScore = 100;
-
-        // Check for memory issues via memory monitor
-        const memoryMonitor = getMemoryMonitor();
-        const memoryMetrics = memoryMonitor.getAll();
-        const criticalAgents = memoryMetrics.filter(m => m.alertLevel === 'critical');
-        const warningAgents = memoryMetrics.filter(m => m.alertLevel === 'warning');
-
-        if (criticalAgents.length > 0) {
-          healthScore -= 30;
-          for (const agent of criticalAgents) {
-            issues.push({ severity: 'critical', message: `${agent.name} has critical memory usage` });
-          }
-          recommendations.push('Consider releasing some agents to free memory');
-        }
-
-        if (warningAgents.length > 0) {
-          healthScore -= 10;
-          for (const agent of warningAgents) {
-            issues.push({ severity: 'warning', message: `${agent.name} has high memory usage` });
-          }
-        }
-
-        // Check cloud sync status
-        if (!this.cloudSync?.isConnected()) {
-          issues.push({ severity: 'info', message: 'Cloud sync not connected' });
-        }
-
-        const summary = healthScore >= 80 ? 'System is healthy' :
-                        healthScore >= 50 ? 'System has some issues' :
-                        'System needs attention';
-
-        const healthResponse: Envelope<HealthResponsePayload> = {
-          v: PROTOCOL_VERSION,
-          type: 'HEALTH_RESPONSE',
-          id: envelope.id,
-          ts: Date.now(),
-          payload: {
-            healthScore: Math.max(0, healthScore),
-            summary,
-            issues,
-            recommendations,
-            crashes: [], // Would need crash tracking implementation
-            alerts: [], // Would need alert tracking implementation
-            stats: {
-              totalCrashes24h: 0,
-              totalAlerts24h: 0,
-              agentCount,
-            },
-          },
-        };
-        connection.send(healthResponse);
-        break;
-      }
-
-      case 'METRICS': {
-        const metricsPayload = envelope.payload as MetricsPayload;
-
-        // Get metrics from memory monitor
-        const memoryMonitor = getMemoryMonitor();
-        let metrics = memoryMonitor.getAll();
-
-        // Filter to specific agent if requested
-        if (metricsPayload.agent) {
-          metrics = metrics.filter(m => m.name === metricsPayload.agent);
-        }
-
-        // Convert to response format
-        const agents = metrics.map(m => ({
-          name: m.name,
-          pid: m.pid,
-          status: m.alertLevel === 'normal' ? 'running' : m.alertLevel,
-          rssBytes: m.current.rssBytes,
-          cpuPercent: m.current.cpuPercent,
-          trend: m.trend,
-          alertLevel: m.alertLevel,
-          highWatermark: m.highWatermark,
-          uptimeMs: m.uptimeMs,
-        }));
-
-        // System metrics
-        const system = {
-          totalMemory: os.totalmem(),
-          freeMemory: os.freemem(),
-          heapUsed: process.memoryUsage().heapUsed,
-        };
-
-        const metricsResponse: Envelope<MetricsResponsePayload> = {
-          v: PROTOCOL_VERSION,
-          type: 'METRICS_RESPONSE',
-          id: envelope.id,
-          ts: Date.now(),
-          payload: { agents, system },
-        };
-        connection.send(metricsResponse);
-        break;
-      }
-    }
+  private getHandlerContext(): HandlerContext {
+    return {
+      router: this.router,
+      storage: this.storage,
+      registry: this.registry,
+      spawnManager: this.spawnManager,
+      startTime: this.startTime,
+      storageHealth: this.storageHealth,
+      daemonVersion: DAEMON_VERSION,
+      connections: this.connections,
+      onLogOutput: this.onLogOutput,
+      sendErrorEnvelope: (conn, msg) => this.sendErrorEnvelope(conn, msg),
+      registerPendingAck: (conn, cid, tms) => this.registerPendingAck(conn, cid, tms),
+      writeConnectedAgentsFile: () => this.writeConnectedAgentsFile(),
+      isInternalAgent: (name) => this.isInternalAgent(name),
+      setStorageHealth: (health) => { this.storageHealth = health; },
+    };
+  }
+
+  /**
+   * Handle incoming message from a connection.
+   * Delegates to the extracted handler module.
+   */
+  private handleMessageDispatch(connection: Connection, envelope: Envelope): void {
+    handleMessage(this.getHandlerContext(), connection, envelope);
   }
 
   private handleAck(connection: Connection, envelope: Envelope<AckPayload>): void {
@@ -1896,7 +861,7 @@ export class Daemon {
       return false;
     }
 
-    const timeout = timeoutMs ?? Daemon.DEFAULT_SYNC_TIMEOUT_MS;
+    const timeout = timeoutMs ?? DEFAULT_SYNC_TIMEOUT_MS;
     const timeoutHandle = setTimeout(() => {
       this.pendingAcks.delete(correlationId);
       this.sendErrorEnvelope(connection, `ACK timeout after ${timeout}ms`);
@@ -1992,20 +957,6 @@ export class Daemon {
    */
   get isRunning(): boolean {
     return this.running;
-  }
-
-  /**
-   * Check if consensus is enabled.
-   */
-  get consensusEnabled(): boolean {
-    return this.consensus?.enabled ?? false;
-  }
-
-  /**
-   * Get the consensus integration (for API access).
-   */
-  getConsensus(): ConsensusIntegration | undefined {
-    return this.consensus;
   }
 
   /**

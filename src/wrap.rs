@@ -252,9 +252,8 @@ impl PtyAutoState {
     }
 }
 
-/// Interactive wrap mode: wraps a CLI in a PTY with terminal passthrough
-/// while connecting to Relaycast for relay message injection.
-/// Usage: `agent-relay codex --full-auto`
+/// Interactive wrap mode: wraps a CLI in a PTY with terminal passthrough.
+/// Usage: `agent-relay wrap codex -- --full-auto`
 pub(crate) async fn run_wrap(
     cli_name: String,
     cli_args: Vec<String>,
@@ -262,7 +261,7 @@ pub(crate) async fn run_wrap(
     telemetry: TelemetryClient,
 ) -> Result<()> {
     let broker_start = Instant::now();
-    let mut agent_spawn_count: u32 = 0;
+    let agent_spawn_count: u32 = 0;
     telemetry.track(TelemetryEvent::BrokerStart);
     // Disable Claude Code auto-suggestions so relay message injection into the PTY
     // cannot accidentally accept a ghost suggestion via the Enter keystroke.
@@ -270,49 +269,12 @@ pub(crate) async fn run_wrap(
     std::env::set_var("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "false");
 
     let requested_name = std::env::var("RELAY_AGENT_NAME").unwrap_or_else(|_| cli_name.clone());
-    let channels = std::env::var("RELAY_CHANNELS").unwrap_or_else(|_| "general".to_string());
-    let channel_list = channels_from_csv(&channels);
 
     eprintln!(
-        "[agent-relay] wrapping {} (agent: {}, channels: {:?})",
-        cli_name, requested_name, channel_list
+        "[agent-relay] wrapping {} (agent: {})",
+        cli_name, requested_name
     );
     eprintln!("[agent-relay] use RUST_LOG=debug for verbose logging");
-
-    // --- Auth & Relaycast connection ---
-    let runtime_cwd = std::env::current_dir()?;
-    let paths = ensure_runtime_paths(&runtime_cwd)?;
-
-    let strict_name = env_flag_enabled("RELAY_STRICT_AGENT_NAME");
-    let relay = connect_relay(RelaySessionOptions {
-        paths: &paths,
-        requested_name: &requested_name,
-        channels: channel_list,
-        strict_name,
-        read_mcp_identity: true,
-        ensure_mcp_config: true,
-        runtime_cwd: &runtime_cwd,
-    })
-    .await?;
-
-    tracing::debug!("connected to relaycast");
-
-    let RelaySession {
-        http_base,
-        relay_workspace_key,
-        self_agent_id,
-        self_names,
-        self_agent_ids,
-        mut ws_inbound_rx,
-        ws_control_tx,
-    } = relay;
-
-    // Values for child agent env vars
-    let child_api_key = relay_workspace_key.clone();
-    let child_base_url = http_base.clone();
-
-    // Spawner for child agents
-    let mut spawner = Spawner::new();
 
     // --- Spawn CLI in PTY ---
     let (pty, mut pty_rx) = PtySession::spawn(
@@ -359,15 +321,6 @@ pub(crate) async fn run_wrap(
         }
     });
 
-    // Dedup for WS events
-    let mut dedup = DedupCache::new(Duration::from_secs(300), 8192);
-
-    // Buffer for extracting message IDs from MCP tool responses in PTY output.
-    // When the agent sends messages via MCP, the response contains the message ID.
-    // Pre-seeding dedup with these IDs prevents self-echo when the same message
-    // arrives via WS — regardless of what identity the MCP server uses.
-    let mut mcp_response_buffer = String::new();
-
     let mut pty_auto = PtyAutoState::new();
     let mut auto_enter_interval = tokio::time::interval(Duration::from_secs(2));
     auto_enter_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -387,9 +340,6 @@ pub(crate) async fn run_wrap(
     let mut echo_buffer = String::new();
     let mut verification_tick = tokio::time::interval(Duration::from_millis(200));
     verification_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-    let mut reap_tick = tokio::time::interval(Duration::from_secs(5));
-    reap_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     // SIGWINCH (terminal resize)
     let mut sigwinch =
@@ -432,20 +382,6 @@ pub(crate) async fn run_wrap(
                         pty_auto.update_auto_suggestion(&text);
                         pty_auto.update_editor_buffer(&text);
                         pty_auto.reset_auto_enter_on_output(&text);
-
-                        // Extract message IDs from MCP tool responses to prevent self-echo.
-                        {
-                            mcp_response_buffer.push_str(&clean_text);
-                            if mcp_response_buffer.len() > 4000 {
-                                let start = floor_char_boundary(&mcp_response_buffer, mcp_response_buffer.len() - 3000);
-                                mcp_response_buffer = mcp_response_buffer[start..].to_string();
-                            }
-                            for msg_id in extract_mcp_message_ids(&mcp_response_buffer) {
-                                if dedup.insert_if_new(&msg_id, Instant::now()) {
-                                    tracing::debug!("pre-seeded dedup with outbound message id: {}", msg_id);
-                                }
-                            }
-                        }
 
                         pty_auto.handle_mcp_approval(&text, &pty).await;
                         pty_auto.handle_bypass_permissions(&text, &pty).await;
@@ -532,160 +468,6 @@ pub(crate) async fn run_wrap(
                     }
                     None => {
                         running = false;
-                    }
-                }
-            }
-
-            // Relay messages from WS → intercept broker commands or queue for PTY injection
-            ws_msg = ws_inbound_rx.recv() => {
-                if let Some(ws_msg) = ws_msg {
-                    // Check for command.invoked event first (spawn/release)
-                    if let Some(cmd_event) = map_ws_broker_command(&ws_msg) {
-                        if !command_targets_self(&cmd_event, &self_agent_id) {
-                            tracing::debug!(
-                                command = %cmd_event.command,
-                                handler_agent_id = ?cmd_event.handler_agent_id,
-                                self_agent_id = %self_agent_id,
-                                "ignoring command event for a different handler"
-                            );
-                            continue;
-                        }
-                        match cmd_event.payload {
-                            BrokerCommandPayload::Spawn(ref params) => {
-                                if params.name.is_empty() || params.cli.is_empty() {
-                                    tracing::error!("spawn command missing name or cli");
-                                    continue;
-                                }
-                                let env_vars = spawn_env_vars(
-                                    &params.name,
-                                    &child_api_key,
-                                    &child_base_url,
-                                    &channels,
-                                );
-                                match spawner
-                                    .spawn_wrap(
-                                        &params.name,
-                                        &params.cli,
-                                        &params.args,
-                                        &env_vars,
-                                        Some(&cmd_event.invoked_by),
-                                    )
-                                    .await
-                                {
-                                    Ok(pid) => {
-                                        agent_spawn_count += 1;
-                                        telemetry.track(TelemetryEvent::AgentSpawn {
-                                            cli: params.cli.clone(),
-                                            runtime: "pty".to_string(),
-                                        });
-                                        tracing::info!(
-                                            child = %params.name,
-                                            cli = %params.cli,
-                                            pid = pid,
-                                            invoked_by = %cmd_event.invoked_by,
-                                            "spawned child agent"
-                                        );
-                                        eprintln!(
-                                            "\r\n[agent-relay] spawned child '{}' (pid {})\r",
-                                            params.name, pid
-                                        );
-                                    }
-                                    Err(error) => {
-                                        tracing::error!(
-                                            child = %params.name,
-                                            error = %error,
-                                            "failed to spawn child agent"
-                                        );
-                                        eprintln!(
-                                            "\r\n[agent-relay] failed to spawn '{}': {}\r",
-                                            params.name, error
-                                        );
-                                    }
-                                }
-                            }
-                            BrokerCommandPayload::Release(ref params) => {
-                                // command.invoked doesn't carry sender_kind, so use Unknown
-                                let sender_is_human =
-                                    is_human_sender(&cmd_event.invoked_by, SenderKind::Unknown);
-                                let owner = spawner.owner_of(&params.name);
-                                if can_release_child(owner, &cmd_event.invoked_by, sender_is_human) {
-                                    match spawner.release(&params.name, Duration::from_secs(2)).await {
-                                        Ok(()) => {
-                                            telemetry.track(TelemetryEvent::AgentRelease {
-                                                cli: String::new(),
-                                                release_reason: "ws_command".to_string(),
-                                                lifetime_seconds: 0,
-                                            });
-                                            tracing::info!(
-                                                child = %params.name,
-                                                released_by = %cmd_event.invoked_by,
-                                                "released child agent"
-                                            );
-                                            eprintln!("\r\n[agent-relay] released child '{}'\r", params.name);
-                                        }
-                                        Err(error) => {
-                                            tracing::error!(
-                                                child = %params.name,
-                                                error = %error,
-                                                "failed to release child agent"
-                                            );
-                                            eprintln!(
-                                                "\r\n[agent-relay] failed to release '{}': {}\r",
-                                                params.name, error
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    tracing::warn!(
-                                        child = %params.name,
-                                        sender = %cmd_event.invoked_by,
-                                        "release denied: sender is not owner or human"
-                                    );
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    // Regular relay message: map and queue for PTY injection
-                    if let Some(mapped) = map_ws_event(&ws_msg) {
-                        if !dedup.insert_if_new(&mapped.event_id, Instant::now()) {
-                            tracing::debug!("dedup: skipping {}", mapped.event_id);
-                            continue;
-                        }
-                        if self_names.contains(&mapped.from)
-                            || mapped
-                                .sender_agent_id
-                                .as_ref()
-                                .is_some_and(|id| self_agent_ids.contains(id))
-                        {
-                            tracing::debug!(
-                                from = %mapped.from,
-                                sender_agent_id = ?mapped.sender_agent_id,
-                                "skipping self-echo in wrap mode"
-                            );
-                            continue;
-                        }
-
-                        let delivery_id = format!("wrap_{}", mapped.event_id);
-                        tracing::debug!(
-                            delivery_id = %delivery_id,
-                            event_id = %mapped.event_id,
-                            "wrap: delivery queued"
-                        );
-
-                        pending_wrap_injections.push_back(PendingWrapInjection {
-                            from: mapped.from,
-                            event_id: mapped.event_id,
-                            body: mapped.text,
-                            target: mapped.target,
-                            queued_at: Instant::now(),
-                        });
-                    } else {
-                        tracing::debug!(
-                            "ws event not mapped: {}",
-                            serde_json::to_string(&ws_msg).unwrap_or_default()
-                        );
                     }
                 }
             }
@@ -833,21 +615,6 @@ pub(crate) async fn run_wrap(
                 pty_auto.try_auto_enter(&pty);
             }
 
-            // Reap child agents that have exited on their own
-            _ = reap_tick.tick() => {
-                if let Ok(exited) = spawner.reap_exited().await {
-                    for name in exited {
-                        telemetry.track(TelemetryEvent::AgentCrash {
-                            cli: String::new(),
-                            exit_code: None,
-                            lifetime_seconds: 0,
-                        });
-                        tracing::info!(child = %name, "child agent exited");
-                        eprintln!("\r\n[agent-relay] child '{}' exited\r", name);
-                    }
-                }
-            }
-
             // SIGWINCH: forward terminal resize to PTY
             _ = sigwinch.recv() => {
                 if let Some((rows, cols)) = get_terminal_size() {
@@ -865,13 +632,6 @@ pub(crate) async fn run_wrap(
 
     // Cleanup
     let _ = pty.shutdown();
-
-    // Terminate all child agents
-    spawner.shutdown_all(Duration::from_secs(2)).await;
-
-    if let Err(e) = ws_control_tx.send(WsControl::Shutdown).await {
-        tracing::warn!(error = %e, "failed to send WS shutdown in wrap cleanup");
-    }
 
     // Restore terminal
     #[cfg(unix)]

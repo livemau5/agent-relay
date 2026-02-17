@@ -7,6 +7,7 @@ import * as http from 'http';
 import WebSocket, { WebSocketServer, WebSocket as WS } from 'ws';
 import { EventEmitter } from 'events';
 import { createLogger, metrics } from '@agent-relay/resiliency';
+import { WebSocketMessageSchema } from '@agent-relay/protocol/schemas';
 import { getWorkspaceManager, WorkspaceManager } from './workspace-manager.js';
 import { getAgentManager, AgentManager } from './agent-manager.js';
 import type {
@@ -942,8 +943,13 @@ export class DaemonApi extends EventEmitter {
     // Handle messages
     ws.on('message', (data) => {
       try {
-        const message = JSON.parse(data.toString());
-        this.handleWebSocketMessage(ws, session, message);
+        const parsed = JSON.parse(data.toString());
+        const result = WebSocketMessageSchema.safeParse(parsed);
+        if (!result.success) {
+          logger.error('Invalid WebSocket message', { errors: result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ') });
+          return;
+        }
+        this.handleWebSocketMessage(ws, session, result.data as { type: string; data?: unknown });
       } catch (err) {
         logger.error('WebSocket message error', { error: String(err) });
       }

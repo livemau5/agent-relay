@@ -155,3 +155,10 @@ export {
   type CpuLimitConfig,
   type AgentCgroupInfo,
 } from './cgroup-manager.js';
+
+export {
+  UserDirectoryService,
+  getDefaultDataDir,
+  getUserDirectoryService,
+  createUserDirectoryService,
+} from './user-directory.js';

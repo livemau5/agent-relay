@@ -25,8 +25,9 @@ export interface JsonlAdapterOptions {
   watchDebounceMs?: number;
 }
 
+import { DEFAULT_CLEANUP_INTERVAL_MS } from '@agent-relay/config/relay-config';
+
 const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const DEFAULT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 const DEFAULT_WATCH_DEBOUNCE_MS = 100;
 
 interface MessageRecord {

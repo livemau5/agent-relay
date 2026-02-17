@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { generateId } from '@agent-relay/wrapper';
 import { createLogger } from '@agent-relay/utils/logger';
+import { AgentsRegistryFileSchema } from '@agent-relay/protocol/schemas';
 
 const log = createLogger('registry');
 
@@ -238,27 +239,35 @@ export class AgentRegistry {
     }
 
     try {
-      const data = JSON.parse(fs.readFileSync(this.registryPath, 'utf-8'));
-      const rawAgents = Array.isArray(data?.agents)
-        ? data.agents
-        : typeof data?.agents === 'object' && data?.agents !== null
-          ? Object.values(data.agents)
+      const parsed = JSON.parse(fs.readFileSync(this.registryPath, 'utf-8'));
+      const fileResult = AgentsRegistryFileSchema.safeParse(parsed);
+      if (!fileResult.success) {
+        log.error('Invalid agents.json format', { errors: fileResult.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ') });
+        return;
+      }
+      // Schema validated the top-level structure; use original parsed data
+      // with passthrough fields for backward-compatible field access.
+      const data = parsed as { agents: unknown };
+      const rawAgents = Array.isArray(data.agents)
+        ? data.agents as Record<string, unknown>[]
+        : typeof data.agents === 'object' && data.agents !== null
+          ? Object.values(data.agents) as Record<string, unknown>[]
           : [];
 
       for (const raw of rawAgents) {
         if (!raw?.name) continue;
         const record: AgentRecord = {
-          id: raw.id ?? `agent-${generateId()}`,
-          name: raw.name,
-          cli: raw.cli,
-          program: raw.program,
-          model: raw.model,
-          task: raw.task,
-          workingDirectory: raw.workingDirectory,
-          team: raw.team,
-          profile: raw.profile,
-          firstSeen: raw.firstSeen ?? new Date().toISOString(),
-          lastSeen: raw.lastSeen ?? new Date().toISOString(),
+          id: (raw.id as string) ?? `agent-${generateId()}`,
+          name: raw.name as string,
+          cli: raw.cli as string | undefined,
+          program: raw.program as string | undefined,
+          model: raw.model as string | undefined,
+          task: raw.task as string | undefined,
+          workingDirectory: raw.workingDirectory as string | undefined,
+          team: raw.team as string | undefined,
+          profile: raw.profile as AgentProfileRecord | undefined,
+          firstSeen: (raw.firstSeen as string) ?? new Date().toISOString(),
+          lastSeen: (raw.lastSeen as string) ?? new Date().toISOString(),
           messagesSent: typeof raw.messagesSent === 'number' ? raw.messagesSent : 0,
           messagesReceived: typeof raw.messagesReceived === 'number' ? raw.messagesReceived : 0,
         };

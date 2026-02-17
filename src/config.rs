@@ -2,7 +2,7 @@ use clap::Parser;
 
 #[derive(Debug, Parser, Clone)]
 #[command(name = "agent-relay")]
-#[command(about = "Wraps an agent CLI in a PTY and bridges Relaycast messages")]
+#[command(about = "Wraps an agent CLI in a PTY with relay message support")]
 pub struct Config {
     #[arg(long)]
     pub name: Option<String>,

@@ -181,14 +181,14 @@ export type WSMessage = z.infer<typeof WSMessageSchema>;
  * Dashboard state schema
  */
 export const DashboardStateSchema = z.object({
-  agents: z.array(z.lazy(() => z.any())), // References AgentSchema
-  messages: z.array(z.lazy(() => z.any())), // References MessageSchema
+  agents: z.array(z.lazy(() => z.unknown())), // References AgentSchema
+  messages: z.array(z.lazy(() => z.unknown())), // References MessageSchema
   currentChannel: z.string(),
   currentThread: z.string().nullable(),
   isConnected: z.boolean(),
   viewMode: z.enum(['local', 'fleet']),
-  fleetData: z.lazy(() => z.any()).nullable(), // References FleetDataSchema
-  sessions: z.array(z.lazy(() => z.any())), // References SessionSchema
-  summaries: z.array(z.lazy(() => z.any())), // References AgentSummarySchema
+  fleetData: z.lazy(() => z.unknown()).nullable(), // References FleetDataSchema
+  sessions: z.array(z.lazy(() => z.unknown())), // References SessionSchema
+  summaries: z.array(z.lazy(() => z.unknown())), // References AgentSummarySchema
 });
 export type DashboardState = z.infer<typeof DashboardStateSchema>;

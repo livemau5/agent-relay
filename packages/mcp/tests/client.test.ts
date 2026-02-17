@@ -37,8 +37,6 @@ function createMockSdkClient() {
     // SDK bindAsShadow signature: (primaryAgent, options)
     bindAsShadow: vi.fn().mockReturnValue(true),
     unbindAsShadow: vi.fn().mockReturnValue(true),
-    createProposal: vi.fn().mockReturnValue(true),
-    vote: vi.fn().mockReturnValue(true),
     removeAgent: vi.fn().mockResolvedValue({ success: true, removed: true }),
     // Event emitter methods
     on: vi.fn(),

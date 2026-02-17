@@ -40,27 +40,19 @@ export default defineConfig({
       },
       {
         find: '@agent-relay/continuity',
-        replacement: path.resolve(__dirname, './packages/continuity/dist/index.js'),
+        replacement: path.resolve(__dirname, './packages/hooks/dist/index.js'),
       },
       {
         find: '@agent-relay/trajectory',
-        replacement: path.resolve(__dirname, './packages/trajectory/dist/index.js'),
+        replacement: path.resolve(__dirname, './packages/hooks/dist/index.js'),
       },
       {
         find: '@agent-relay/hooks',
         replacement: path.resolve(__dirname, './packages/hooks/dist/index.js'),
       },
       {
-        find: '@agent-relay/state',
-        replacement: path.resolve(__dirname, './packages/state/dist/index.js'),
-      },
-      {
-        find: '@agent-relay/policy',
-        replacement: path.resolve(__dirname, './packages/policy/dist/index.js'),
-      },
-      {
         find: '@agent-relay/memory',
-        replacement: path.resolve(__dirname, './packages/memory/dist/index.js'),
+        replacement: path.resolve(__dirname, './packages/utils/dist/index.js'),
       },
       {
         find: '@agent-relay/utils',
@@ -69,10 +61,6 @@ export default defineConfig({
       {
         find: '@agent-relay/resiliency',
         replacement: path.resolve(__dirname, './packages/resiliency/dist/index.js'),
-      },
-      {
-        find: '@agent-relay/user-directory',
-        replacement: path.resolve(__dirname, './packages/user-directory/dist/index.js'),
       },
       {
         find: '@agent-relay/daemon',
@@ -99,7 +87,6 @@ export default defineConfig({
     exclude: [
       '**/node_modules/**',
       '**/dist/**',
-      'packages/sdk-ts/**', // Uses Node.js test runner, not vitest
     ],
     coverage: {
       provider: 'v8',

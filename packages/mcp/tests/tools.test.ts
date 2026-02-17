@@ -26,10 +26,6 @@ import {
   relayShadowBindSchema,
   handleRelayShadowUnbind,
   relayShadowUnbindSchema,
-  handleRelayProposal,
-  relayProposalSchema,
-  handleRelayVote,
-  relayVoteSchema,
   handleRelayAdminChannelJoin,
   relayAdminChannelJoinSchema,
   handleRelayAdminRemoveMember,
@@ -64,8 +60,6 @@ function createMockClient(overrides: Partial<Record<keyof RelayClient, ReturnTyp
     adminRemoveMember: vi.fn(),
     bindAsShadow: vi.fn(),
     unbindAsShadow: vi.fn(),
-    createProposal: vi.fn(),
-    vote: vi.fn(),
     removeAgent: vi.fn(),
     getHealth: vi.fn(),
     getMetrics: vi.fn(),
@@ -1075,172 +1069,6 @@ describe('relay_shadow_unbind', () => {
 });
 
 // ============================================================================
-// Consensus/Voting Tool Tests
-// ============================================================================
-
-describe('relay_proposal', () => {
-  let mockClient: RelayClient;
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mockClient = createMockClient();
-  });
-
-  it('creates a proposal', async () => {
-    vi.mocked(mockClient.createProposal).mockResolvedValue({ success: true });
-
-    const input = relayProposalSchema.parse({
-      id: 'budget-2024',
-      description: 'Vote on Q1 budget allocation',
-      options: ['Option A: $50k', 'Option B: $75k', 'Option C: $100k'],
-    });
-    const result = await handleRelayProposal(mockClient, input);
-
-    expect(result).toBe('Proposal "budget-2024" created successfully. Options: Option A: $50k, Option B: $75k, Option C: $100k');
-    expect(mockClient.createProposal).toHaveBeenCalledWith({
-      id: 'budget-2024',
-      description: 'Vote on Q1 budget allocation',
-      options: ['Option A: $50k', 'Option B: $75k', 'Option C: $100k'],
-      votingMethod: undefined,
-      deadline: undefined,
-    });
-  });
-
-  it('creates a proposal with voting method', async () => {
-    vi.mocked(mockClient.createProposal).mockResolvedValue({ success: true });
-
-    const input = relayProposalSchema.parse({
-      id: 'critical-decision',
-      description: 'Requires unanimous agreement',
-      options: ['approve', 'reject'],
-      voting_method: 'unanimous',
-    });
-    const result = await handleRelayProposal(mockClient, input);
-
-    expect(result).toContain('created successfully');
-    expect(mockClient.createProposal).toHaveBeenCalledWith({
-      id: 'critical-decision',
-      description: 'Requires unanimous agreement',
-      options: ['approve', 'reject'],
-      votingMethod: 'unanimous',
-      deadline: undefined,
-    });
-  });
-
-  it('creates a proposal with deadline', async () => {
-    vi.mocked(mockClient.createProposal).mockResolvedValue({ success: true });
-    const deadline = Date.now() + 3600000; // 1 hour from now
-
-    const input = relayProposalSchema.parse({
-      id: 'timed-vote',
-      description: 'Vote must be completed within 1 hour',
-      options: ['yes', 'no'],
-      deadline,
-    });
-    const result = await handleRelayProposal(mockClient, input);
-
-    expect(result).toContain('created successfully');
-    expect(mockClient.createProposal).toHaveBeenCalledWith({
-      id: 'timed-vote',
-      description: 'Vote must be completed within 1 hour',
-      options: ['yes', 'no'],
-      votingMethod: undefined,
-      deadline,
-    });
-  });
-
-  it('returns error when proposal creation fails', async () => {
-    vi.mocked(mockClient.createProposal).mockResolvedValue({
-      success: false,
-      error: 'Proposal ID already exists',
-    });
-
-    const input = relayProposalSchema.parse({
-      id: 'duplicate',
-      description: 'Test',
-      options: ['a', 'b'],
-    });
-    const result = await handleRelayProposal(mockClient, input);
-
-    expect(result).toBe('Failed to create proposal: Proposal ID already exists');
-  });
-});
-
-describe('relay_vote', () => {
-  let mockClient: RelayClient;
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mockClient = createMockClient();
-  });
-
-  it('casts a vote on a proposal', async () => {
-    vi.mocked(mockClient.vote).mockResolvedValue({ success: true });
-
-    const input = relayVoteSchema.parse({
-      proposal_id: 'budget-2024',
-      vote: 'Option B: $75k',
-    });
-    const result = await handleRelayVote(mockClient, input);
-
-    expect(result).toBe('Vote "Option B: $75k" cast on proposal "budget-2024"');
-    expect(mockClient.vote).toHaveBeenCalledWith({
-      proposalId: 'budget-2024',
-      vote: 'Option B: $75k',
-      reason: undefined,
-    });
-  });
-
-  it('casts a vote with reason', async () => {
-    vi.mocked(mockClient.vote).mockResolvedValue({ success: true });
-
-    const input = relayVoteSchema.parse({
-      proposal_id: 'critical-decision',
-      vote: 'approve',
-      reason: 'This aligns with our Q2 goals',
-    });
-    const result = await handleRelayVote(mockClient, input);
-
-    expect(result).toBe('Vote "approve" cast on proposal "critical-decision"');
-    expect(mockClient.vote).toHaveBeenCalledWith({
-      proposalId: 'critical-decision',
-      vote: 'approve',
-      reason: 'This aligns with our Q2 goals',
-    });
-  });
-
-  it('returns error when vote fails', async () => {
-    vi.mocked(mockClient.vote).mockResolvedValue({
-      success: false,
-      error: 'Voting period has ended',
-    });
-
-    const input = relayVoteSchema.parse({
-      proposal_id: 'expired-vote',
-      vote: 'yes',
-    });
-    const result = await handleRelayVote(mockClient, input);
-
-    expect(result).toBe('Failed to vote: Voting period has ended');
-  });
-
-  it('supports standard vote options', async () => {
-    vi.mocked(mockClient.vote).mockResolvedValue({ success: true });
-
-    const standardVotes = ['approve', 'reject', 'abstain'];
-    for (const voteOption of standardVotes) {
-      const input = relayVoteSchema.parse({
-        proposal_id: 'test-proposal',
-        vote: voteOption,
-      });
-      await handleRelayVote(mockClient, input);
-    }
-
-    expect(mockClient.vote).toHaveBeenCalledTimes(3);
-  });
-});
-
-// ============================================================================
 // Complete SDK/MCP Parity Integration Tests
 // ============================================================================
 
@@ -1258,8 +1086,6 @@ describe('SDK/MCP parity scenarios', () => {
     vi.mocked(mockClient.joinChannel).mockResolvedValue({ success: true });
     vi.mocked(mockClient.sendChannelMessage).mockResolvedValue(undefined);
     vi.mocked(mockClient.broadcast).mockResolvedValue(undefined);
-    vi.mocked(mockClient.createProposal).mockResolvedValue({ success: true });
-    vi.mocked(mockClient.vote).mockResolvedValue({ success: true });
     vi.mocked(mockClient.leaveChannel).mockResolvedValue({ success: true });
     vi.mocked(mockClient.release).mockResolvedValue({ success: true });
 
@@ -1276,19 +1102,7 @@ describe('SDK/MCP parity scenarios', () => {
     await handleRelayBroadcast(mockClient, { message: 'Project started!' });
     expect(mockClient.broadcast).toHaveBeenCalled();
 
-    // 4. Create a proposal for decision making
-    await handleRelayProposal(mockClient, {
-      id: 'arch-decision',
-      description: 'Choose architecture',
-      options: ['Monolith', 'Microservices'],
-    });
-    expect(mockClient.createProposal).toHaveBeenCalled();
-
-    // 5. Cast votes
-    await handleRelayVote(mockClient, { proposal_id: 'arch-decision', vote: 'Microservices' });
-    expect(mockClient.vote).toHaveBeenCalled();
-
-    // 6. Send channel update
+    // 4. Send channel update
     await handleRelayChannelMessage(mockClient, { channel: '#coordination', message: 'Decision made!' });
     expect(mockClient.sendChannelMessage).toHaveBeenCalled();
 

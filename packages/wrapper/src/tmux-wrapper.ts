@@ -13,14 +13,13 @@
  */
 
 import { exec, execSync, spawn, ChildProcess } from 'node:child_process';
-import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { BaseWrapper, type BaseWrapperConfig } from './base-wrapper.js';
 import { OutputParser, type ParsedCommand, type ParsedSummary, parseSummaryWithDetails, parseSessionEndFromOutput } from './parser.js';
 import {
   hasContinuityCommand,
   parseContinuityCommand,
-} from '@agent-relay/continuity';
+} from '@agent-relay/hooks';
 import { InboxManager } from './inbox.js';
 import type { SendPayload, SendMeta } from '@agent-relay/protocol/types';
 import { SqliteStorageAdapter } from '@agent-relay/storage/sqlite-adapter';
@@ -55,14 +54,23 @@ import {
 } from './shared.js';
 import { getTmuxPanePid } from './idle-detector.js';
 import { DEFAULT_TMUX_WRAPPER_CONFIG } from '@agent-relay/config/relay-config';
+import {
+  type TmuxPaneContext,
+  sendKeys as paneSendKeys,
+  sendKeysLiteral as paneSendKeysLiteral,
+  pasteLiteral as panePasteLiteral,
+  getLastLine as paneGetLastLine,
+  hasVisibleInput as paneHasVisibleInput,
+  isInputClear as paneIsInputClear,
+  getCursorX as paneGetCursorX,
+  waitForClearInput as paneWaitForClearInput,
+  capturePaneSignature as paneCapturePaneSignature,
+  waitForStablePane as paneWaitForStablePane,
+  getPromptPattern as paneGetPromptPattern,
+} from './tmux-pane-utils.js';
 
 const execAsync = promisify(exec);
 
-// Constants for cursor stability detection in waitForClearInput
-/** Number of consecutive polls with stable cursor before assuming input is clear */
-const STABLE_CURSOR_THRESHOLD = 3;
-/** Maximum cursor X position that indicates a prompt (typical prompts are 1-4 chars) */
-const MAX_PROMPT_CURSOR_POSITION = 4;
 /** Maximum characters to show in debug log truncation */
 const DEBUG_LOG_TRUNCATE_LENGTH = 40;
 /** Maximum characters to show in relay command log truncation */
@@ -213,6 +221,19 @@ export class TmuxWrapper extends BaseWrapper {
       } else if (state === 'CONNECTING') {
         this.logStderr('Connecting to relay daemon...');
       }
+    };
+  }
+
+  /**
+   * Build a TmuxPaneContext for delegation to tmux-pane-utils functions.
+   */
+  private getPaneContext(): TmuxPaneContext {
+    return {
+      tmuxPath: this.tmuxPath,
+      sessionName: this.sessionName,
+      cliType: this.cliType,
+      debug: this.config.debug,
+      log: (msg: string) => this.logStderr(msg),
     };
   }
 
@@ -448,8 +469,9 @@ export class TmuxWrapper extends BaseWrapper {
       await sleep(500);  // Ensure Enter is processed and command starts before we continue
       this.logStderr('Command sent');
 
-    } catch (err: any) {
-      throw new Error(`Failed to create tmux session: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Failed to create tmux session: ${msg}`);
     }
 
     // Wait for session to be ready
@@ -535,8 +557,9 @@ export class TmuxWrapper extends BaseWrapper {
       }
 
       this.agentId = ledger.agentId;
-    } catch (err: any) {
-      this.logStderr(`Failed to initialize agent ID: ${err.message}`, true);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logStderr(`Failed to initialize agent ID: ${msg}`, true);
     }
   }
 
@@ -553,8 +576,9 @@ export class TmuxWrapper extends BaseWrapper {
       } else {
         this.logStderr('Could not get pane PID for idle detection (will use output analysis)');
       }
-    } catch (err: any) {
-      this.logStderr(`Failed to initialize idle detector PID: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logStderr(`Failed to initialize idle detector PID: ${msg}`);
     }
   }
 
@@ -650,8 +674,9 @@ export class TmuxWrapper extends BaseWrapper {
           this.logStderr(`[CONTINUITY] Loaded context for ${this.config.name}`);
         }
       }
-    } catch (err: any) {
-      this.logStderr(`[CONTINUITY] Failed to load context: ${err.message}`, true);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logStderr(`[CONTINUITY] Failed to load context: ${msg}`, true);
     }
   }
 
@@ -831,8 +856,8 @@ export class TmuxWrapper extends BaseWrapper {
       // Also check for injection opportunity
       this.checkForInjectionOpportunity();
 
-    } catch (err: any) {
-      if (err.message?.includes('no such session')) {
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message?.includes('no such session')) {
         this.stop();
       }
     }
@@ -1176,8 +1201,9 @@ export class TmuxWrapper extends BaseWrapper {
         });
         this.checkForInjectionOpportunity();
       }
-    } catch (err: any) {
-      this.logStderr(`[CONTINUITY] Error: ${err.message}`, true);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logStderr(`[CONTINUITY] Error: ${msg}`, true);
     }
   }
 
@@ -1250,16 +1276,18 @@ export class TmuxWrapper extends BaseWrapper {
         } else {
           this.logStderr(`Spawn failed: ${result.error}`, true);
         }
-      } catch (err: any) {
-        this.logStderr(`Spawn API call failed: ${err.message}`, true);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logStderr(`Spawn API call failed: ${msg}`, true);
       }
     } else if (this.config.onSpawn) {
       // Fall back to callback
       try {
         await this.config.onSpawn(name, cli, task);
         spawned = true;
-      } catch (err: any) {
-        this.logStderr(`Spawn failed: ${err.message}`, true);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logStderr(`Spawn failed: ${msg}`, true);
       }
     }
 
@@ -1330,15 +1358,17 @@ export class TmuxWrapper extends BaseWrapper {
         } else {
           this.logStderr(`Release failed: ${result.error}`, true);
         }
-      } catch (err: any) {
-        this.logStderr(`Release API call failed: ${err.message}`, true);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logStderr(`Release API call failed: ${msg}`, true);
       }
     } else if (this.config.onRelease) {
       // Fall back to callback
       try {
         await this.config.onRelease(name);
-      } catch (err: any) {
-        this.logStderr(`Release failed: ${err.message}`, true);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logStderr(`Release failed: ${msg}`, true);
       }
     }
   }
@@ -1748,11 +1778,12 @@ export class TmuxWrapper extends BaseWrapper {
         this.sendSyncAck(msg.messageId, msg.sync, 'ERROR', { error: 'injection_failed' });
       }
 
-    } catch (err: any) {
-      this.logStderr(`Injection failed: ${err.message}`, true);
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.logStderr(`Injection failed: ${errMsg}`, true);
       // Record failure for adaptive throttling
       this.throttle.recordFailure();
-      this.sendSyncAck(msg.messageId, msg.sync, 'ERROR', { error: err.message });
+      this.sendSyncAck(msg.messageId, msg.sync, 'ERROR', { error: errMsg });
     } finally {
       this.isInjecting = false;
 
@@ -1782,60 +1813,18 @@ export class TmuxWrapper extends BaseWrapper {
     return false;
   }
 
-  /**
-   * Send special keys to tmux
-   */
+  // Pane interaction methods delegated to tmux-pane-utils.ts
+
   private async sendKeys(keys: string): Promise<void> {
-    const cmd = `"${this.tmuxPath}" send-keys -t ${this.sessionName} ${keys}`;
-    try {
-      await execAsync(cmd);
-      this.logStderr(`[sendKeys] Sent: ${keys}`);
-    } catch (err: any) {
-      this.logStderr(`[sendKeys] Failed to send ${keys}: ${err.message}`, true);
-      throw err;
-    }
+    return paneSendKeys(this.getPaneContext(), keys);
   }
 
-  /**
-   * Send literal text to tmux
-   */
   private async sendKeysLiteral(text: string): Promise<void> {
-    // Escape for shell and use -l for literal
-    // Must escape: \ " $ ` ! and remove any newlines
-    const escaped = text
-      .replace(/[\r\n]+/g, ' ')  // Remove any newlines first
-      .replace(/\\/g, '\\\\')
-      .replace(/"/g, '\\"')
-      .replace(/\$/g, '\\$')
-      .replace(/`/g, '\\`')
-      .replace(/!/g, '\\!');
-    try {
-      await execAsync(`"${this.tmuxPath}" send-keys -t ${this.sessionName} -l "${escaped}"`);
-      this.logStderr(`[sendKeysLiteral] Sent ${text.length} chars`);
-    } catch (err: any) {
-      this.logStderr(`[sendKeysLiteral] Failed: ${err.message}`, true);
-      throw err;
-    }
+    return paneSendKeysLiteral(this.getPaneContext(), text);
   }
 
-  /**
-   * Paste text using tmux buffer with optional bracketed paste to avoid interleaving with ongoing output.
-   * Some CLIs (like droid) don't handle bracketed paste sequences properly, so we skip -p for them.
-   */
   private async pasteLiteral(text: string): Promise<void> {
-    // Sanitize newlines to keep injection single-line inside paste buffer
-    const sanitized = text.replace(/[\r\n]+/g, ' ');
-    const escaped = sanitized
-      .replace(/\\/g, '\\\\')
-      .replace(/"/g, '\\"')
-      .replace(/\$/g, '\\$')
-      .replace(/`/g, '\\`')
-      .replace(/!/g, '\\!');
-
-    // Set tmux buffer then paste
-    const setBufferCmd = `"${this.tmuxPath}" set-buffer -- "${escaped}"`;
-    await execAsync(setBufferCmd);
-    await execAsync(`"${this.tmuxPath}" paste-buffer -t ${this.sessionName}`);
+    return panePasteLiteral(this.getPaneContext(), text);
   }
 
   /**
@@ -1848,212 +1837,49 @@ export class TmuxWrapper extends BaseWrapper {
     this.lastSummaryHash = '';
   }
 
-  /**
-   * Get the prompt pattern for the current CLI type.
-   */
   private getPromptPattern(): RegExp {
-    return CLI_QUIRKS.getPromptPattern(this.cliType);
+    return paneGetPromptPattern(this.getPaneContext());
   }
 
-  /**
-   * Capture the last non-empty line from the tmux pane.
-   */
   private async getLastLine(): Promise<string> {
-    try {
-      const { stdout } = await execAsync(
-        `"${this.tmuxPath}" capture-pane -t ${this.sessionName} -p -J 2>/dev/null`
-      );
-      const lines = stdout.split('\n').filter(l => l.length > 0);
-      return lines[lines.length - 1] || '';
-    } catch {
-      return '';
-    }
+    return paneGetLastLine(this.getPaneContext());
   }
 
-  /**
-   * Detect if the provided line contains visible user input (beyond the prompt).
-   */
   private hasVisibleInput(line: string): boolean {
-    const cleanLine = stripAnsi(line).trimEnd();
-    if (cleanLine === '') return false;
-
-    return !this.getPromptPattern().test(cleanLine);
+    return paneHasVisibleInput(this.getPaneContext(), line);
   }
 
-  /**
-   * Check if the input line is clear (no user-typed text after the prompt).
-   * Returns true if the last visible line appears to be just a prompt.
-   */
   private async isInputClear(lastLine?: string): Promise<boolean> {
-    try {
-      const lineToCheck = lastLine ?? await this.getLastLine();
-      const cleanLine = stripAnsi(lineToCheck).trimEnd();
-      const isClear = this.getPromptPattern().test(cleanLine);
-
-      if (this.config.debug) {
-        const truncatedLine = cleanLine.substring(0, Math.min(DEBUG_LOG_TRUNCATE_LENGTH, cleanLine.length));
-        this.logStderr(`isInputClear: lastLine="${truncatedLine}", clear=${isClear}`);
-      }
-
-      return isClear;
-    } catch {
-      // If we can't capture, assume not clear (safer)
-      return false;
-    }
+    return paneIsInputClear(this.getPaneContext(), lastLine, DEBUG_LOG_TRUNCATE_LENGTH);
   }
 
-  /**
-   * Get cursor X position to detect input length.
-   * Returns the cursor column (0-indexed).
-   */
   private async getCursorX(): Promise<number> {
-    try {
-      const { stdout } = await execAsync(
-        `"${this.tmuxPath}" display-message -t ${this.sessionName} -p "#{cursor_x}" 2>/dev/null`
-      );
-      return parseInt(stdout.trim(), 10) || 0;
-    } catch {
-      return 0;
-    }
+    return paneGetCursorX(this.getPaneContext());
   }
 
-  /**
-   * Wait for the input line to be clear before injecting.
-   * Polls until the input appears empty or timeout is reached.
-   *
-   * @param maxWaitMs Maximum time to wait (default 5000ms)
-   * @param pollIntervalMs How often to check (default 200ms)
-   * @returns true if input became clear, false if timed out
-   */
   private async waitForClearInput(maxWaitMs = 5000, pollIntervalMs = 200): Promise<boolean> {
-    const startTime = Date.now();
-    let lastCursorX = -1;
-    let stableCursorCount = 0;
-
-    while (Date.now() - startTime < maxWaitMs) {
-      const lastLine = await this.getLastLine();
-
-      // Check if input line is just a prompt
-      if (await this.isInputClear(lastLine)) {
-        return true;
-      }
-
-      const hasInput = this.hasVisibleInput(lastLine);
-
-      // Also check cursor stability - if cursor is moving, agent is typing
-      const cursorX = await this.getCursorX();
-      if (!hasInput && cursorX === lastCursorX) {
-        stableCursorCount++;
-        // If cursor has been stable for enough polls and at typical prompt position,
-        // the agent might be done but we just can't match the prompt pattern
-        if (stableCursorCount >= STABLE_CURSOR_THRESHOLD && cursorX <= MAX_PROMPT_CURSOR_POSITION) {
-          this.logStderr(`waitForClearInput: cursor stable at x=${cursorX}, assuming clear`);
-          return true;
-        }
-      } else {
-        stableCursorCount = 0;
-        lastCursorX = cursorX;
-      }
-
-      await sleep(pollIntervalMs);
-    }
-
-    this.logStderr(`waitForClearInput: timed out after ${maxWaitMs}ms`);
-    return false;
+    return paneWaitForClearInput(this.getPaneContext(), maxWaitMs, pollIntervalMs);
   }
 
-  /**
-   * Capture a signature of the current pane content for stability checks.
-   * Uses hash+length to cheaply detect changes without storing full content.
-   */
   private async capturePaneSignature(): Promise<string | null> {
-    try {
-      const { stdout } = await execAsync(
-        `"${this.tmuxPath}" capture-pane -t ${this.sessionName} -p -J -S - 2>/dev/null`
-      );
-      const hash = crypto.createHash('sha1').update(stdout).digest('hex');
-      return `${stdout.length}:${hash}`;
-    } catch {
-      return null;
-    }
+    return paneCapturePaneSignature(this.getPaneContext());
   }
 
-  /**
-   * Wait for pane output to stabilize before injecting to avoid interleaving with ongoing output.
-   * Uses adaptive timeout based on idle detector confidence for faster injection when safe.
-   *
-   * @param maxWaitMs - Maximum time to wait (default from config)
-   * @param pollIntervalMs - Polling interval (default from config)
-   * @param requiredStablePolls - Consecutive stable polls needed (default 2)
-   * @param priority - Message priority (lower = more urgent, can use shorter timeout)
-   */
   private async waitForStablePane(
     maxWaitMs = 800,
     pollIntervalMs = 150,
     requiredStablePolls = 2,
     priority?: number
   ): Promise<boolean> {
-    const start = Date.now();
-
-    // Adaptive timeout based on idle confidence and priority
-    // If idle detector shows high confidence (process state), we can be more aggressive
     const idleResult = this.checkIdleForInjection();
-    const highConfidence = idleResult.confidence >= 0.9;
-
-    // Priority-based timeout adjustment (urgent messages get shorter timeout)
-    let effectiveMaxWait = maxWaitMs;
-    if (priority !== undefined && priority <= 1) {
-      // Urgent/high priority: reduce timeout by 50%
-      effectiveMaxWait = Math.min(maxWaitMs, highConfidence ? 200 : 400);
-    } else if (highConfidence) {
-      // High confidence from process state: reduce timeout by 60%
-      effectiveMaxWait = Math.floor(maxWaitMs * 0.4);
-    }
-
-    let lastSig = await this.capturePaneSignature();
-    if (!lastSig) return false;
-
-    let stableCount = 0;
-
-    // Fast initial check - if already stable, exit quickly
-    await sleep(Math.min(pollIntervalMs, 50));
-    const initialSig = await this.capturePaneSignature();
-    if (initialSig && initialSig === lastSig) {
-      stableCount = 1;
-      // If high confidence and initial check stable, we're good
-      if (highConfidence && stableCount >= 1) {
-        this.logStderr(`waitForStablePane: fast exit (high confidence, ${Date.now() - start}ms)`);
-        return true;
-      }
-    } else if (initialSig) {
-      lastSig = initialSig;
-    }
-
-    while (Date.now() - start < effectiveMaxWait) {
-      await sleep(pollIntervalMs);
-      const sig = await this.capturePaneSignature();
-      if (!sig) continue;
-
-      if (sig === lastSig) {
-        stableCount++;
-        if (stableCount >= requiredStablePolls) {
-          this.logStderr(`waitForStablePane: stable after ${Date.now() - start}ms`);
-          return true;
-        }
-      } else {
-        stableCount = 0;
-        lastSig = sig;
-      }
-    }
-
-    // Even on timeout, if we had at least 1 stable poll and high confidence, proceed
-    if (stableCount >= 1 && highConfidence) {
-      this.logStderr(`waitForStablePane: proceeding with partial stability (high confidence)`);
-      return true;
-    }
-
-    this.logStderr(`waitForStablePane: timed out after ${Date.now() - start}ms`);
-    return false;
+    return paneWaitForStablePane(
+      this.getPaneContext(),
+      idleResult.confidence,
+      maxWaitMs,
+      pollIntervalMs,
+      requiredStablePolls,
+      priority
+    );
   }
 
   /**

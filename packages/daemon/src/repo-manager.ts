@@ -13,6 +13,7 @@ import * as path from 'path';
 import { execSync, spawn } from 'child_process';
 import { EventEmitter } from 'events';
 import { createLogger } from '@agent-relay/resiliency';
+import { ReposConfigSchema } from '@agent-relay/protocol/schemas';
 
 const logger = createLogger('repo-manager');
 
@@ -79,9 +80,15 @@ export class RepoManager extends EventEmitter {
     try {
       if (fs.existsSync(this.configPath)) {
         const data = fs.readFileSync(this.configPath, 'utf-8');
-        const config = JSON.parse(data) as ReposConfig;
-        logger.info('Loaded repo config', { repoCount: Object.keys(config.repos).length });
-        return config;
+        const parsed = JSON.parse(data);
+        const result = ReposConfigSchema.safeParse(parsed);
+        if (!result.success) {
+          logger.warn('Invalid repo config, starting fresh', { errors: result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ') });
+        } else {
+          const config = result.data as ReposConfig;
+          logger.info('Loaded repo config', { repoCount: Object.keys(config.repos).length });
+          return config;
+        }
       }
     } catch (err) {
       logger.warn('Failed to load repo config, starting fresh', { error: String(err) });

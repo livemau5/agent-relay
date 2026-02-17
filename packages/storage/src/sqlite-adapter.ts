@@ -11,6 +11,7 @@ import {
   type StoredMessage,
   type StoredSession,
 } from './adapter.js';
+import type { PayloadKind } from '@agent-relay/protocol/types';
 
 export interface SqliteAdapterOptions {
   dbPath: string;
@@ -20,10 +21,10 @@ export interface SqliteAdapterOptions {
   cleanupIntervalMs?: number;
 }
 
+import { DEFAULT_CLEANUP_INTERVAL_MS } from '@agent-relay/config/relay-config';
+
 /** Default retention: 7 days */
 const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-/** Default cleanup interval: 1 hour */
-const DEFAULT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 
 // Re-export types for backwards compatibility
 export type { StoredSession, SessionQuery } from './adapter.js';
@@ -31,9 +32,9 @@ export type { StoredSession, SessionQuery } from './adapter.js';
 type SqliteDriverName = 'bun' | 'better-sqlite3' | 'node';
 
 interface SqliteStatement {
-  run: (...params: any[]) => unknown;
-  all: (...params: any[]) => any[];
-  get: (...params: any[]) => any;
+  run: (...params: unknown[]) => unknown;
+  all: (...params: unknown[]) => unknown[];
+  get: (...params: unknown[]) => unknown;
 }
 
 interface SqliteDatabase {
@@ -69,7 +70,7 @@ export class SqliteStorageAdapter implements StorageAdapter {
   }
 
   private isBunRuntime(): boolean {
-    return typeof (globalThis as any).Bun !== 'undefined';
+    return typeof (globalThis as unknown as Record<string, unknown>).Bun !== 'undefined';
   }
 
   /** node:sqlite is only available in Node 22.5+ */
@@ -83,26 +84,26 @@ export class SqliteStorageAdapter implements StorageAdapter {
       // bun:sqlite - built-in to Bun runtime, API compatible with better-sqlite3
       // Use indirect import to avoid TypeScript errors in Node.js builds
       const bunSqlite = 'bun:sqlite';
-      const mod: any = await import(/* @vite-ignore */ bunSqlite);
-      const Database = mod.Database;
-      const db: any = new Database(this.dbPath);
+      const mod = await import(/* @vite-ignore */ bunSqlite) as Record<string, unknown>;
+      const Database = mod.Database as new (path: string) => SqliteDatabase;
+      const db = new Database(this.dbPath);
       db.exec('PRAGMA journal_mode = WAL;');
-      return db as SqliteDatabase;
+      return db;
     }
 
     if (driver === 'node') {
       // Use require() to avoid toolchains that don't recognize node:sqlite yet (Vitest/Vite).
       const require = createRequire(import.meta.url);
-      const mod: any = require('node:sqlite');
-      const db: any = new mod.DatabaseSync(this.dbPath);
+      const mod = require('node:sqlite') as { DatabaseSync: new (path: string) => SqliteDatabase };
+      const db = new mod.DatabaseSync(this.dbPath);
       db.exec('PRAGMA journal_mode = WAL;');
-      return db as SqliteDatabase;
+      return db;
     }
 
     // better-sqlite3 - Use dynamic import
-    const mod: any = await import('better-sqlite3');
-    const DatabaseCtor: any = mod.default ?? mod;
-    const db: any = new DatabaseCtor(this.dbPath);
+    const mod = await import('better-sqlite3') as Record<string, unknown>;
+    const DatabaseCtor = (mod.default ?? mod) as new (path: string) => SqliteDatabase;
+    const db = new DatabaseCtor(this.dbPath);
     if (typeof db.pragma === 'function') {
       db.pragma('journal_mode = WAL');
     } else {
@@ -483,25 +484,25 @@ export class SqliteStorageAdapter implements StorageAdapter {
       LIMIT ?
     `);
 
-    const rows = stmt.all(...params, limit);
-    return rows.map((row: any) => ({
-      id: row.id,
-      ts: row.ts,
-      from: row.sender,
-      to: row.recipient,
-      topic: row.topic ?? undefined,
-      kind: row.kind,
-      body: row.body,
-      data: row.data ? JSON.parse(row.data) : undefined,
-      payloadMeta: row.payload_meta ? JSON.parse(row.payload_meta) : undefined,
-      thread: row.thread ?? undefined,
-      deliverySeq: row.delivery_seq ?? undefined,
-      deliverySessionId: row.delivery_session_id ?? undefined,
-      sessionId: row.session_id ?? undefined,
-      status: row.status,
+    const rows = stmt.all(...params, limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: row.id as string,
+      ts: row.ts as number,
+      from: row.sender as string,
+      to: row.recipient as string,
+      topic: (row.topic as string | null) ?? undefined,
+      kind: row.kind as PayloadKind,
+      body: row.body as string,
+      data: row.data ? JSON.parse(row.data as string) : undefined,
+      payloadMeta: row.payload_meta ? JSON.parse(row.payload_meta as string) : undefined,
+      thread: (row.thread as string | null) ?? undefined,
+      deliverySeq: (row.delivery_seq as number | null) ?? undefined,
+      deliverySessionId: (row.delivery_session_id as string | null) ?? undefined,
+      sessionId: (row.session_id as string | null) ?? undefined,
+      status: row.status as MessageStatus,
       is_urgent: row.is_urgent === 1,
       is_broadcast: row.is_broadcast === 1,
-      replyCount: row.reply_count || 0,
+      replyCount: (row.reply_count as number) || 0,
     }));
   }
 
@@ -528,27 +529,27 @@ export class SqliteStorageAdapter implements StorageAdapter {
       LIMIT 1
     `);
 
-    const row: any = stmt.get(id, `${id}%`);
+    const row = stmt.get(id, `${id}%`) as Record<string, unknown> | undefined;
     if (!row) return null;
 
     return {
-      id: row.id,
-      ts: row.ts,
-      from: row.sender,
-      to: row.recipient,
-      topic: row.topic ?? undefined,
-      kind: row.kind,
-      body: row.body,
-      data: row.data ? JSON.parse(row.data) : undefined,
-      payloadMeta: row.payload_meta ? JSON.parse(row.payload_meta) : undefined,
-      thread: row.thread ?? undefined,
-      deliverySeq: row.delivery_seq ?? undefined,
-      deliverySessionId: row.delivery_session_id ?? undefined,
-      sessionId: row.session_id ?? undefined,
-      status: row.status ?? 'unread',
+      id: row.id as string,
+      ts: row.ts as number,
+      from: row.sender as string,
+      to: row.recipient as string,
+      topic: (row.topic as string | null) ?? undefined,
+      kind: row.kind as PayloadKind,
+      body: row.body as string,
+      data: row.data ? JSON.parse(row.data as string) : undefined,
+      payloadMeta: row.payload_meta ? JSON.parse(row.payload_meta as string) : undefined,
+      thread: (row.thread as string | null) ?? undefined,
+      deliverySeq: (row.delivery_seq as number | null) ?? undefined,
+      deliverySessionId: (row.delivery_session_id as string | null) ?? undefined,
+      sessionId: (row.session_id as string | null) ?? undefined,
+      status: (row.status as MessageStatus | null) ?? 'unread',
       is_urgent: row.is_urgent === 1,
       is_broadcast: row.is_broadcast === 1,
-      replyCount: row.reply_count || 0,
+      replyCount: (row.reply_count as number) || 0,
     };
   }
 
@@ -564,22 +565,22 @@ export class SqliteStorageAdapter implements StorageAdapter {
       ORDER BY delivery_seq ASC, ts ASC
     `);
 
-    const rows = stmt.all(agentName, sessionId);
-    return rows.map((row: any) => ({
-      id: row.id,
-      ts: row.ts,
-      from: row.sender,
-      to: row.recipient,
-      topic: row.topic ?? undefined,
-      kind: row.kind,
-      body: row.body,
-      data: row.data ? JSON.parse(row.data) : undefined,
-      payloadMeta: row.payload_meta ? JSON.parse(row.payload_meta) : undefined,
-      thread: row.thread ?? undefined,
-      deliverySeq: row.delivery_seq ?? undefined,
-      deliverySessionId: row.delivery_session_id ?? undefined,
-      sessionId: row.session_id ?? undefined,
-      status: row.status ?? 'unread',
+    const rows = stmt.all(agentName, sessionId) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: row.id as string,
+      ts: row.ts as number,
+      from: row.sender as string,
+      to: row.recipient as string,
+      topic: (row.topic as string | null) ?? undefined,
+      kind: row.kind as PayloadKind,
+      body: row.body as string,
+      data: row.data ? JSON.parse(row.data as string) : undefined,
+      payloadMeta: row.payload_meta ? JSON.parse(row.payload_meta as string) : undefined,
+      thread: (row.thread as string | null) ?? undefined,
+      deliverySeq: (row.delivery_seq as number | null) ?? undefined,
+      deliverySessionId: (row.delivery_session_id as string | null) ?? undefined,
+      sessionId: (row.session_id as string | null) ?? undefined,
+      status: (row.status as MessageStatus | null) ?? 'unread',
       is_urgent: row.is_urgent === 1,
       is_broadcast: row.is_broadcast === 1,
     }));
@@ -731,19 +732,19 @@ export class SqliteStorageAdapter implements StorageAdapter {
       LIMIT ?
     `);
 
-    const rows = stmt.all(...params, limit);
-    return rows.map((row: any) => ({
-      id: row.id,
-      agentName: row.agent_name,
-      cli: row.cli ?? undefined,
-      projectId: row.project_id ?? undefined,
-      projectRoot: row.project_root ?? undefined,
-      startedAt: row.started_at,
-      endedAt: row.ended_at ?? undefined,
-      messageCount: row.message_count,
-      summary: row.summary ?? undefined,
-      resumeToken: row.resume_token ?? undefined,
-      closedBy: row.closed_by ?? undefined,
+    const rows = stmt.all(...params, limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: row.id as string,
+      agentName: row.agent_name as string,
+      cli: (row.cli as string | null) ?? undefined,
+      projectId: (row.project_id as string | null) ?? undefined,
+      projectRoot: (row.project_root as string | null) ?? undefined,
+      startedAt: row.started_at as number,
+      endedAt: (row.ended_at as number | null) ?? undefined,
+      messageCount: row.message_count as number,
+      summary: (row.summary as string | null) ?? undefined,
+      resumeToken: (row.resume_token as string | null) ?? undefined,
+      closedBy: (row.closed_by as 'agent' | 'disconnect' | 'error' | null) ?? undefined,
     }));
   }
 
@@ -761,24 +762,24 @@ export class SqliteStorageAdapter implements StorageAdapter {
       FROM sessions
       WHERE resume_token = ?
       LIMIT 1
-    `).get(resumeToken) as any;
+    `).get(resumeToken) as Record<string, unknown> | undefined;
 
     if (!row) {
       return null;
     }
 
     return {
-      id: row.id,
-      agentName: row.agent_name,
-      cli: row.cli ?? undefined,
-      projectId: row.project_id ?? undefined,
-      projectRoot: row.project_root ?? undefined,
-      startedAt: row.started_at,
-      endedAt: row.ended_at ?? undefined,
-      messageCount: row.message_count,
-      summary: row.summary ?? undefined,
-      resumeToken: row.resume_token ?? undefined,
-      closedBy: row.closed_by ?? undefined,
+      id: row.id as string,
+      agentName: row.agent_name as string,
+      cli: (row.cli as string | null) ?? undefined,
+      projectId: (row.project_id as string | null) ?? undefined,
+      projectRoot: (row.project_root as string | null) ?? undefined,
+      startedAt: row.started_at as number,
+      endedAt: (row.ended_at as number | null) ?? undefined,
+      messageCount: row.message_count as number,
+      summary: (row.summary as string | null) ?? undefined,
+      resumeToken: (row.resume_token as string | null) ?? undefined,
+      closedBy: (row.closed_by as 'agent' | 'disconnect' | 'error' | null) ?? undefined,
     };
   }
 
@@ -826,18 +827,18 @@ export class SqliteStorageAdapter implements StorageAdapter {
       WHERE agent_name = ?
     `);
 
-    const row: any = stmt.get(agentName);
+    const row = stmt.get(agentName) as Record<string, unknown> | undefined;
     if (!row) return null;
 
     return {
-      agentName: row.agent_name,
-      projectId: row.project_id ?? undefined,
-      lastUpdated: row.last_updated,
-      currentTask: row.current_task ?? undefined,
-      completedTasks: row.completed_tasks ? JSON.parse(row.completed_tasks) : undefined,
-      decisions: row.decisions ? JSON.parse(row.decisions) : undefined,
-      context: row.context ?? undefined,
-      files: row.files ? JSON.parse(row.files) : undefined,
+      agentName: row.agent_name as string,
+      projectId: (row.project_id as string | null) ?? undefined,
+      lastUpdated: row.last_updated as number,
+      currentTask: (row.current_task as string | null) ?? undefined,
+      completedTasks: row.completed_tasks ? JSON.parse(row.completed_tasks as string) : undefined,
+      decisions: row.decisions ? JSON.parse(row.decisions as string) : undefined,
+      context: (row.context as string | null) ?? undefined,
+      files: row.files ? JSON.parse(row.files as string) : undefined,
     };
   }
 
@@ -852,16 +853,16 @@ export class SqliteStorageAdapter implements StorageAdapter {
       ORDER BY last_updated DESC
     `);
 
-    const rows = stmt.all();
-    return rows.map((row: any) => ({
-      agentName: row.agent_name,
-      projectId: row.project_id ?? undefined,
-      lastUpdated: row.last_updated,
-      currentTask: row.current_task ?? undefined,
-      completedTasks: row.completed_tasks ? JSON.parse(row.completed_tasks) : undefined,
-      decisions: row.decisions ? JSON.parse(row.decisions) : undefined,
-      context: row.context ?? undefined,
-      files: row.files ? JSON.parse(row.files) : undefined,
+    const rows = stmt.all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      agentName: row.agent_name as string,
+      projectId: (row.project_id as string | null) ?? undefined,
+      lastUpdated: row.last_updated as number,
+      currentTask: (row.current_task as string | null) ?? undefined,
+      completedTasks: row.completed_tasks ? JSON.parse(row.completed_tasks as string) : undefined,
+      decisions: row.decisions ? JSON.parse(row.decisions as string) : undefined,
+      context: (row.context as string | null) ?? undefined,
+      files: row.files ? JSON.parse(row.files as string) : undefined,
     }));
   }
 
@@ -909,15 +910,15 @@ export class SqliteStorageAdapter implements StorageAdapter {
       WHERE agent_name = ?
     `);
 
-    const row: any = stmt.get(agentName);
+    const row = stmt.get(agentName) as Record<string, unknown> | undefined;
     if (!row) return null;
 
     return {
-      agentName: row.agent_name,
-      status: row.status,
-      statusText: row.status_text ?? undefined,
-      lastActivity: row.last_activity,
-      typingIn: row.typing_in ?? undefined,
+      agentName: row.agent_name as string,
+      status: row.status as 'online' | 'away' | 'busy' | 'offline',
+      statusText: (row.status_text as string | undefined) ?? undefined,
+      lastActivity: row.last_activity as number,
+      typingIn: (row.typing_in as string | undefined) ?? undefined,
     };
   }
 
@@ -938,13 +939,13 @@ export class SqliteStorageAdapter implements StorageAdapter {
       ORDER BY last_activity DESC
     `);
 
-    const rows = stmt.all();
-    return rows.map((row: any) => ({
-      agentName: row.agent_name,
-      status: row.status,
-      statusText: row.status_text ?? undefined,
-      lastActivity: row.last_activity,
-      typingIn: row.typing_in ?? undefined,
+    const rows = stmt.all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      agentName: row.agent_name as string,
+      status: row.status as 'online' | 'away' | 'busy' | 'offline',
+      statusText: (row.status_text as string | undefined) ?? undefined,
+      lastActivity: row.last_activity as number,
+      typingIn: (row.typing_in as string | undefined) ?? undefined,
     }));
   }
 
@@ -992,12 +993,12 @@ export class SqliteStorageAdapter implements StorageAdapter {
       WHERE agent_name = ? AND channel = ?
     `);
 
-    const row: any = stmt.get(agentName, channel);
+    const row = stmt.get(agentName, channel) as Record<string, unknown> | undefined;
     if (!row) return null;
 
     return {
-      lastReadTs: row.last_read_ts,
-      lastReadId: row.last_read_id ?? undefined,
+      lastReadTs: row.last_read_ts as number,
+      lastReadId: (row.last_read_id as string | undefined) ?? undefined,
     };
   }
 

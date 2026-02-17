@@ -43,7 +43,7 @@ import {
   parseContinuityCommand,
   hasContinuityCommand,
   type ContinuityManager,
-} from '@agent-relay/continuity';
+} from '@agent-relay/hooks';
 import { UniversalIdleDetector } from './idle-detector.js';
 import { StuckDetector, type StuckEvent, type StuckReason } from './stuck-detector.js';
 
@@ -688,8 +688,9 @@ export abstract class BaseWrapper extends EventEmitter {
       }
 
       this.agentId = ledger.agentId;
-    } catch (err: any) {
-      console.error(`[${this.config.name}] Failed to initialize agent ID: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[${this.config.name}] Failed to initialize agent ID: ${msg}`);
     }
   }
 
@@ -725,8 +726,9 @@ export abstract class BaseWrapper extends EventEmitter {
           thread: 'continuity-response',
         });
       }
-    } catch (err: any) {
-      console.error(`[${this.config.name}] Continuity command error: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[${this.config.name}] Continuity command error: ${msg}`);
     }
   }
 

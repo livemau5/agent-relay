@@ -24,12 +24,27 @@ import type { StorageAdapter } from '@agent-relay/storage/adapter';
 import type { AgentRegistry } from './agent-registry.js';
 import { routerLog } from '@agent-relay/utils/logger';
 import { RateLimiter, NoOpRateLimiter, type RateLimitConfig } from './rate-limiter.js';
-import * as crypto from 'node:crypto';
+import {
+  PROCESSING_TIMEOUT_MS,
+  SPAWNING_TIMEOUT_MS,
+  RECENT_USER_TTL_MS,
+} from '@agent-relay/config/relay-config';
 import {
   DeliveryTracker,
   type DeliveryReliabilityOptions,
 } from './delivery-tracker.js';
 import type { ChannelMembershipStore } from './channel-membership-store.js';
+import {
+  type ChannelContext,
+  removeFromAllChannels as channelRemoveFromAll,
+  handleChannelJoin as channelHandleJoin,
+  handleChannelLeave as channelHandleLeave,
+  routeChannelMessage as channelRouteMessage,
+  handleMembershipUpdate as channelHandleMembershipUpdate,
+  autoJoinChannel as channelAutoJoin,
+  autoRejoinChannelsForAgent as channelAutoRejoin,
+  restoreChannelMemberships as channelRestoreMemberships,
+} from './router-channels.js';
 
 export interface RoutableConnection {
   id: string;
@@ -46,27 +61,6 @@ export interface RoutableConnection {
   close(): void;
   send(envelope: Envelope): boolean;
   getNextSeq(topic: string, peer: string): number;
-}
-
-export interface RemoteAgentInfo {
-  name: string;
-  status: string;
-  daemonId: string;
-  daemonName: string;
-  machineId: string;
-}
-
-export interface CrossMachineHandler {
-  sendCrossMachineMessage(
-    targetDaemonId: string,
-    targetAgent: string,
-    fromAgent: string,
-    content: string,
-    metadata?: Record<string, unknown>
-  ): Promise<boolean>;
-  isRemoteAgent(agentName: string): RemoteAgentInfo | undefined;
-  /** Check if a user is on a remote machine (connected via cloud dashboard) */
-  isRemoteUser?(userName: string): RemoteAgentInfo | undefined;
 }
 
 interface ProcessingState {
@@ -88,7 +82,6 @@ export class Router {
   private subscriptions: Map<string, Set<string>> = new Map(); // topic -> Set<agentName>
   private processingAgents: Map<string, ProcessingState> = new Map(); // agentName -> processing state
   private registry?: AgentRegistry;
-  private crossMachineHandler?: CrossMachineHandler;
   private deliveryTracker: DeliveryTracker;
 
   /** Shadow relationships: primaryAgent -> list of shadow configs */
@@ -116,13 +109,7 @@ export class Router {
    * Messages to these users are persisted so they appear in the dashboard.
    */
   private recentlyDisconnectedUsers: Map<string, number> = new Map();
-  private static readonly RECENT_USER_TTL_MS = 5 * 60 * 1000; // 5 minutes
-
-  /** Default timeout for processing indicator (30 seconds) */
-  private static readonly PROCESSING_TIMEOUT_MS = 30_000;
-
-  /** Timeout for spawning agent entries (60 seconds) */
-  private static readonly SPAWNING_TIMEOUT_MS = 60_000;
+  // Timing constants imported from @agent-relay/config/relay-config
 
   /** Callback when processing state changes (for real-time dashboard updates) */
   private onProcessingStateChange?: () => void;
@@ -135,7 +122,6 @@ export class Router {
     delivery?: Partial<DeliveryReliabilityOptions>;
     registry?: AgentRegistry;
     onProcessingStateChange?: () => void;
-    crossMachineHandler?: CrossMachineHandler;
     /** Rate limit configuration. Set to null to disable rate limiting. */
     rateLimit?: Partial<RateLimitConfig> | null;
     channelMembershipStore?: ChannelMembershipStore;
@@ -144,7 +130,6 @@ export class Router {
     this.channelMembershipStore = options.channelMembershipStore;
     this.registry = options.registry;
     this.onProcessingStateChange = options.onProcessingStateChange;
-    this.crossMachineHandler = options.crossMachineHandler;
     this.deliveryTracker = new DeliveryTracker({
       storage: this.storage,
       delivery: options.delivery,
@@ -157,50 +142,25 @@ export class Router {
   }
 
   /**
-   * Restore channel memberships from persisted storage.
+   * Build a ChannelContext for delegation to router-channels functions.
    */
-  async restoreChannelMemberships(): Promise<void> {
-    if (!this.storage && !this.channelMembershipStore) return;
-
-    try {
-      if (this.channelMembershipStore) {
-        const memberships = await this.channelMembershipStore.loadMemberships();
-        for (const membership of memberships) {
-          this.handleMembershipUpdate({
-            channel: membership.channel,
-            member: membership.member,
-            action: 'join',
-          });
-        }
-      }
-
-      if (this.storage) {
-        const messages = await this.storage.getMessages({ order: 'asc' });
-        for (const msg of messages) {
-          const channel = msg.to;
-          const data = msg.data as Record<string, unknown> | undefined;
-          const membership = data?._channelMembership as { member?: string; action?: 'join' | 'leave' | 'invite' } | undefined;
-          if (!channel || !membership?.member) {
-            continue;
-          }
-          const action = membership.action ?? 'join';
-          this.handleMembershipUpdate({
-            channel,
-            member: membership.member,
-            action,
-          });
-        }
-      }
-    } catch (err) {
-      routerLog.error('Failed to restore channel memberships', { error: String(err) });
-    }
+  private getChannelContext(): ChannelContext {
+    return {
+      storage: this.storage,
+      channelMembershipStore: this.channelMembershipStore,
+      channels: this.channels,
+      memberChannels: this.memberChannels,
+      agents: this.agents,
+      users: this.users,
+      getConnectionByName: (name) => this.getConnectionByName(name),
+    };
   }
 
   /**
-   * Set or update the cross-machine handler.
+   * Restore channel memberships from persisted storage.
    */
-  setCrossMachineHandler(handler: CrossMachineHandler): void {
-    this.crossMachineHandler = handler;
+  async restoreChannelMemberships(): Promise<void> {
+    return channelRestoreMemberships(this.getChannelContext());
   }
 
   /**
@@ -233,7 +193,7 @@ export class Router {
     const timestamp = this.spawningAgents.get(agentName);
     if (!timestamp) return false;
     // Check if spawn has timed out
-    if (Date.now() - timestamp > Router.SPAWNING_TIMEOUT_MS) {
+    if (Date.now() - timestamp > SPAWNING_TIMEOUT_MS) {
       this.spawningAgents.delete(agentName);
       return false;
     }
@@ -246,7 +206,7 @@ export class Router {
   private cleanupStaleSpawning(): void {
     const now = Date.now();
     for (const [name, timestamp] of this.spawningAgents) {
-      if (now - timestamp > Router.SPAWNING_TIMEOUT_MS) {
+      if (now - timestamp > SPAWNING_TIMEOUT_MS) {
         this.spawningAgents.delete(name);
         routerLog.debug(`Cleaned up stale spawning entry: ${name}`);
       }
@@ -261,7 +221,7 @@ export class Router {
   private cleanupStaleRecentUsers(): void {
     const now = Date.now();
     for (const [name, timestamp] of this.recentlyDisconnectedUsers) {
-      if (now - timestamp > Router.RECENT_USER_TTL_MS) {
+      if (now - timestamp > RECENT_USER_TTL_MS) {
         this.recentlyDisconnectedUsers.delete(name);
         routerLog.debug(`Cleaned up stale recently-disconnected user: ${name}`);
       }
@@ -346,7 +306,7 @@ export class Router {
             // Track recently disconnected users so messages to them are persisted
             // (e.g., agent replies to __cli_sender__ show up in dashboard)
             this.recentlyDisconnectedUsers.set(connection.agentName, Date.now());
-            routerLog.info(`User fully unregistered: ${connection.agentName} (all connections closed, tracked for ${Router.RECENT_USER_TTL_MS / 1000}s)`);
+            routerLog.info(`User fully unregistered: ${connection.agentName} (all connections closed, tracked for ${RECENT_USER_TTL_MS / 1000}s)`);
             // Clean up stale entries on each disconnect so the map doesn't grow unbounded
             this.cleanupStaleRecentUsers();
           } else {
@@ -388,20 +348,7 @@ export class Router {
    * Remove a member from all channels they're in.
    */
   private removeFromAllChannels(memberName: string): void {
-    const memberChannelSet = this.memberChannels.get(memberName);
-    if (!memberChannelSet) return;
-
-    for (const channelName of memberChannelSet) {
-      const members = this.channels.get(channelName);
-      if (members) {
-        members.delete(memberName);
-        // Clean up empty channels
-        if (members.size === 0) {
-          this.channels.delete(channelName);
-        }
-      }
-    }
-    this.memberChannels.delete(memberName);
+    channelRemoveFromAll(this.getChannelContext(), memberName);
   }
 
   /**
@@ -584,31 +531,22 @@ export class Router {
    * Route a SEND message to its destination(s).
    */
   route(from: RoutableConnection, envelope: SendEnvelope): void {
-    // Check if this is a cross-machine message (injected from cloud)
-    const isCrossMachine = envelope.payload?.data?._crossMachine === true;
-
-    // Use envelope.from for cross-machine messages where the connection is the recipient,
-    // otherwise use the connection's agent name (normal local messages)
-    const senderName = isCrossMachine ? envelope.from : (envelope.from || from.agentName);
+    const senderName = envelope.from || from.agentName;
     if (!senderName) {
       routerLog.warn('Dropping message - sender has no name');
       return;
     }
 
-    // Skip rate limiting, processing state, and send recording for cross-machine messages
-    // These only apply to local agents sending messages
-    if (!isCrossMachine) {
-      // Check rate limit
-      if (!this.rateLimiter.tryAcquire(senderName)) {
-        routerLog.warn(`Rate limited: ${senderName}`);
-        return;
-      }
-
-      // Agent is responding - clear their processing state
-      this.clearProcessing(senderName);
-
-      this.registry?.recordSend(senderName);
+    // Check rate limit
+    if (!this.rateLimiter.tryAcquire(senderName)) {
+      routerLog.warn(`Rate limited: ${senderName}`);
+      return;
     }
+
+    // Agent is responding - clear their processing state
+    this.clearProcessing(senderName);
+
+    this.registry?.recordSend(senderName);
 
     const to = envelope.to;
     const topic = envelope.topic;
@@ -708,20 +646,8 @@ export class Router {
     const userConnections = this.users.get(to);
     const hasTarget = agentTarget || (userConnections && userConnections.size > 0);
 
-    // If target not found locally, check remote
+    // If target not found locally, check for known agent or spawning agent
     if (!hasTarget) {
-      const remoteAgent = this.crossMachineHandler?.isRemoteAgent(to);
-      if (remoteAgent) {
-        routerLog.info(`Routing to remote agent: ${to}`, { daemonName: remoteAgent.daemonName });
-        return this.sendToRemoteAgent(from, to, envelope, remoteAgent);
-      }
-      // Also check if it's a remote user (human connected via cloud dashboard)
-      const remoteUser = this.crossMachineHandler?.isRemoteUser?.(to);
-      if (remoteUser) {
-        routerLog.info(`Routing to remote user: ${to}`, { daemonName: remoteUser.daemonName });
-        return this.sendToRemoteAgent(from, to, envelope, remoteUser);
-      }
-
       // Check if this is a known agent (has connected before) - queue for later delivery
       // This prevents message drops during brief disconnections or spawn timing issues
       if (this.registry?.has(to)) {
@@ -733,7 +659,7 @@ export class Router {
       // Check if target is a recently disconnected user (e.g., __cli_sender__)
       // Persist the message so it appears in dashboard history even though the user disconnected
       const recentUserTs = this.recentlyDisconnectedUsers.get(to);
-      if (recentUserTs && Date.now() - recentUserTs < Router.RECENT_USER_TTL_MS) {
+      if (recentUserTs && Date.now() - recentUserTs < RECENT_USER_TTL_MS) {
         routerLog.info(`Target "${to}" is a recently disconnected user, persisting message for dashboard visibility`);
         this.persistMessageForOfflineAgent(from, to, envelope);
         return true; // Message accepted (persisted), not dropped
@@ -793,67 +719,6 @@ export class Router {
       this.setProcessing(to, deliver.id);
     }
     return sent;
-  }
-
-  /**
-   * Send a message to an agent on a remote machine via cloud.
-   */
-  private sendToRemoteAgent(
-    from: string,
-    to: string,
-    envelope: SendEnvelope,
-    remoteAgent: RemoteAgentInfo
-  ): boolean {
-    if (!this.crossMachineHandler) {
-      routerLog.warn('Cross-machine handler not available');
-      return false;
-    }
-
-    // Send asynchronously via cloud
-    this.crossMachineHandler.sendCrossMachineMessage(
-      remoteAgent.daemonId,
-      to,
-      from,
-      envelope.payload.body,
-      {
-        topic: envelope.topic,
-        thread: envelope.payload.thread,
-        kind: envelope.payload.kind,
-        data: envelope.payload.data,
-        originalId: envelope.id,
-      }
-    ).then((sent) => {
-      if (sent) {
-        routerLog.info(`Cross-machine message sent to ${to}`, { daemonName: remoteAgent.daemonName });
-        // Persist as cross-machine message
-        this.storage?.saveMessage({
-          id: envelope.id || `cross-${Date.now()}`,
-          ts: Date.now(),
-          from,
-          to,
-          topic: envelope.topic,
-          kind: envelope.payload.kind,
-          body: envelope.payload.body,
-          data: {
-            ...envelope.payload.data,
-            _crossMachine: true,
-            _targetDaemon: remoteAgent.daemonId,
-            _targetDaemonName: remoteAgent.daemonName,
-          },
-          thread: envelope.payload.thread,
-          status: 'unread',
-          is_urgent: false,
-          is_broadcast: false,
-        }).catch(err => routerLog.error('Failed to persist cross-machine message', { error: String(err) }));
-      } else {
-        routerLog.error(`Failed to send cross-machine message to ${to}`);
-      }
-    }).catch(err => {
-      routerLog.error('Cross-machine send error', { error: String(err) });
-    });
-
-    // Return true immediately - message is queued
-    return true;
   }
 
   /**
@@ -1216,7 +1081,7 @@ export class Router {
     const timer = setTimeout(() => {
       this.clearProcessing(agentName);
       routerLog.warn(`Processing timeout for ${agentName}`);
-    }, Router.PROCESSING_TIMEOUT_MS);
+    }, PROCESSING_TIMEOUT_MS);
 
     this.processingAgents.set(agentName, {
       startedAt: Date.now(),
@@ -1350,56 +1215,7 @@ export class Router {
     connection: RoutableConnection,
     envelope: Envelope<ChannelJoinPayload>
   ): void {
-    // Use payload.member if provided (admin mode), otherwise use connection's name
-    const memberName = envelope.payload.member ?? connection.agentName;
-    if (!memberName) {
-      routerLog.warn('CHANNEL_JOIN from connection without name and no member specified');
-      return;
-    }
-
-    const channel = envelope.payload.channel;
-    const isAdminJoin = Boolean(envelope.payload.member);
-
-    // Get or create channel
-    let members = this.channels.get(channel);
-    if (!members) {
-      members = new Set();
-      this.channels.set(channel, members);
-    }
-
-    // Check if already a member
-    if (members.has(memberName)) {
-      routerLog.debug(`${memberName} already in ${channel}`);
-      return;
-    }
-
-    // Only notify existing members for non-admin joins (agents joining themselves)
-    // Admin joins are silent to avoid spamming notifications when syncing
-    if (!isAdminJoin) {
-      const existingMembers = members ? Array.from(members) : [];
-      for (const existingMember of existingMembers) {
-        const memberConn = this.getConnectionByName(existingMember);
-        if (memberConn) {
-          const joinNotification: Envelope<ChannelJoinPayload> = {
-            v: PROTOCOL_VERSION,
-            type: 'CHANNEL_JOIN',
-            id: generateId(),
-            ts: Date.now(),
-            from: memberName,
-            payload: envelope.payload,
-          };
-          memberConn.send(joinNotification);
-        }
-      }
-    }
-
-    const added = this.addChannelMember(channel, memberName, { persist: true });
-    if (!added) {
-      routerLog.debug(`${memberName} already in ${channel}`);
-      return;
-    }
-
-    routerLog.info(`${memberName} joined ${channel} (${this.channels.get(channel)?.size ?? 0} members)${isAdminJoin ? ' [admin]' : ''}`);
+    channelHandleJoin(this.getChannelContext(), connection, envelope);
   }
 
   /**
@@ -1411,51 +1227,7 @@ export class Router {
     connection: RoutableConnection,
     envelope: Envelope<ChannelLeavePayload>
   ): void {
-    // Use payload.member if provided (admin mode), otherwise use connection's name
-    const memberName = envelope.payload.member ?? connection.agentName;
-    if (!memberName) {
-      routerLog.warn('CHANNEL_LEAVE from connection without name and no member specified');
-      return;
-    }
-
-    const channel = envelope.payload.channel;
-    const isAdminRemove = Boolean(envelope.payload.member);
-    const members = this.channels.get(channel);
-
-    if (!members || !members.has(memberName)) {
-      routerLog.debug(`${memberName} not in ${channel}, ignoring leave`);
-      return;
-    }
-
-    const removed = this.removeChannelMember(channel, memberName, { persist: true });
-    if (!removed) {
-      routerLog.debug(`${memberName} not in ${channel}, ignoring leave`);
-      return;
-    }
-
-    // Only notify remaining members for non-admin removes
-    // Admin removes are silent to avoid spamming notifications
-    if (!isAdminRemove) {
-      const remainingMembers = this.channels.get(channel);
-      if (remainingMembers) {
-        for (const remainingMember of remainingMembers) {
-          const memberConn = this.getConnectionByName(remainingMember);
-          if (memberConn) {
-            const leaveNotification: Envelope<ChannelLeavePayload> = {
-              v: PROTOCOL_VERSION,
-              type: 'CHANNEL_LEAVE',
-              id: generateId(),
-              ts: Date.now(),
-              from: memberName,
-              payload: envelope.payload,
-            };
-            memberConn.send(leaveNotification);
-          }
-        }
-      }
-    }
-
-    routerLog.info(`${memberName} left ${channel}${isAdminRemove ? ' [admin]' : ''}`);
+    channelHandleLeave(this.getChannelContext(), connection, envelope);
   }
 
   /**
@@ -1465,194 +1237,10 @@ export class Router {
     connection: RoutableConnection,
     envelope: Envelope<ChannelMessagePayload>
   ): void {
-    const senderName = connection.agentName;
-    if (!senderName) {
-      routerLog.warn('CHANNEL_MESSAGE from connection without name');
-      return;
-    }
-
-    const channel = envelope.payload.channel;
-    const members = this.channels.get(channel);
-
-    routerLog.info(`routeChannelMessage: channel=${channel} sender=${senderName} members=${members ? Array.from(members).join(',') : 'NONE'}`);
-
-    if (!members) {
-      routerLog.warn(`Message to non-existent channel ${channel} (available channels: ${Array.from(this.channels.keys()).join(', ')})`);
-      return;
-    }
-
-    // Case-insensitive membership check
-    const senderMemberName = this.findMemberInSet(members, senderName);
-    if (!senderMemberName) {
-      routerLog.warn(`${senderName} not a member of ${channel} (members: ${Array.from(members).join(', ')})`);
-      return;
-    }
-
-    // Route to all members except the sender (no echo)
-    const allMembers = Array.from(members);
-    routerLog.info(`Routing channel message from ${senderName} to ${channel}`, {
-      totalMembers: allMembers.length,
-      members: allMembers,
-    });
-
-    let deliveredCount = 0;
-    const undeliveredMembers: string[] = [];
-    const connectedAgents = Array.from(this.agents.keys());
-    const connectedUsers = Array.from(this.users.keys());
-    routerLog.info(`Connected entities: agents=[${connectedAgents.join(',')}] users=[${connectedUsers.join(',')}]`);
-
-    for (const memberName of members) {
-      // Case-insensitive comparison to skip sender
-      if (this.namesMatch(memberName, senderName)) {
-        continue;
-      }
-
-      // Check for agent connection first
-      const agentConn = this.agents.get(memberName);
-      if (agentConn) {
-        const deliverEnvelope: Envelope<ChannelMessagePayload> = {
-          v: PROTOCOL_VERSION,
-          type: 'CHANNEL_MESSAGE',
-          id: generateId(),
-          ts: Date.now(),
-          from: senderName,
-          payload: envelope.payload,
-        };
-        const sent = agentConn.send(deliverEnvelope);
-        if (sent) {
-          deliveredCount++;
-          routerLog.info(`Delivered to ${memberName} (agent)`);
-        } else {
-          routerLog.warn(`Failed to send to ${memberName}`);
-          undeliveredMembers.push(memberName);
-        }
-        continue;
-      }
-
-      // Check for user connections (send to ALL for multi-tab support)
-      const userConnections = this.users.get(memberName);
-      if (userConnections && userConnections.size > 0) {
-        let anyDelivered = false;
-        for (const userConn of userConnections) {
-          const deliverEnvelope: Envelope<ChannelMessagePayload> = {
-            v: PROTOCOL_VERSION,
-            type: 'CHANNEL_MESSAGE',
-            id: generateId(),
-            ts: Date.now(),
-            from: senderName,
-            payload: envelope.payload,
-          };
-          const sent = userConn.send(deliverEnvelope);
-          if (sent) {
-            anyDelivered = true;
-            routerLog.info(`Delivered to ${memberName} (user connection ${userConn.id})`);
-          }
-        }
-        if (anyDelivered) {
-          deliveredCount++;
-        } else {
-          routerLog.warn(`Failed to send to any connection for user ${memberName}`);
-          undeliveredMembers.push(memberName);
-        }
-        continue;
-      }
-
-      // Member not connected
-      routerLog.warn(`Member ${memberName} is registered in channel but NOT connected to daemon - message not delivered`);
-      undeliveredMembers.push(memberName);
-    }
-
-    // Persist channel message
-    this.persistChannelMessage(envelope, senderName);
-
-    const recipientCount = allMembers.length - 1; // Exclude sender
-    routerLog.info(`${senderName} -> ${channel}: delivered to ${deliveredCount}/${recipientCount} members`);
-
-    // Log warning if some members didn't receive the message
-    if (undeliveredMembers.length > 0) {
-      routerLog.warn(`Channel message undelivered to: [${undeliveredMembers.join(', ')}] - these agents may need to reconnect to the relay daemon`);
-    }
+    channelRouteMessage(this.getChannelContext(), connection, envelope);
   }
 
-  /**
-   * Persist a channel message to storage.
-   */
-  private persistChannelMessage(
-    envelope: Envelope<ChannelMessagePayload>,
-    from: string
-  ): void {
-    if (!this.storage) return;
-
-    const payloadData = {
-      ...envelope.payload.data,
-      _isChannelMessage: true,
-      _channel: envelope.payload.channel,
-      _mentions: envelope.payload.mentions,
-    };
-
-    this.storage.saveMessage({
-      id: envelope.id,
-      ts: envelope.ts,
-      from,
-      to: envelope.payload.channel, // Channel name as "to"
-      topic: undefined,
-      kind: 'message',
-      body: envelope.payload.body,
-      data: payloadData,
-      thread: envelope.payload.thread,
-      status: 'unread',
-      is_urgent: false,
-      is_broadcast: true, // Channel messages are effectively broadcasts
-    }).catch((err) => {
-      routerLog.error('Failed to persist channel message', { error: String(err) });
-    });
-  }
-
-  private persistChannelMembership(
-    channel: string,
-    member: string,
-    action: 'join' | 'leave',
-    opts?: { invitedBy?: string }
-  ): void {
-    if (this.storage) {
-      this.storage.saveMessage({
-        id: crypto.randomUUID(),
-        ts: Date.now(),
-        from: '__system__',
-        to: channel,
-        topic: undefined,
-        kind: 'state', // membership events stored as state
-        body: `${action}:${member}`,
-        data: {
-          _channelMembership: {
-            member,
-            action,
-            invitedBy: opts?.invitedBy,
-          },
-        },
-        status: 'read',
-        is_urgent: false,
-        is_broadcast: true,
-      }).catch((err) => {
-        routerLog.error('Failed to persist channel membership', { error: String(err) });
-      });
-    }
-
-    if (this.channelMembershipStore) {
-      const persistPromise = action === 'leave'
-        ? this.channelMembershipStore.removeMember(channel, member)
-        : this.channelMembershipStore.addMember(channel, member);
-
-      persistPromise.catch((err) => {
-        routerLog.error('Failed to sync channel membership to cloud store', {
-          channel,
-          member,
-          action,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      });
-    }
-  }
+  // persistChannelMessage and persistChannelMembership are now in router-channels.ts
 
   /**
    * Get all members of a channel.
@@ -1728,125 +1316,17 @@ export class Router {
   }
 
   /**
-   * Check if a member is in a Set (case-insensitive).
-   * Returns the actual stored name if found, undefined otherwise.
-   */
-  private findMemberInSet(members: Set<string>, name: string): string | undefined {
-    // Try exact match first
-    if (members.has(name)) return name;
-
-    // Fall back to case-insensitive search
-    const lowerName = name.toLowerCase();
-    for (const member of members) {
-      if (member.toLowerCase() === lowerName) return member;
-    }
-    return undefined;
-  }
-
-  /**
-   * Check if two names match (case-insensitive).
-   */
-  private namesMatch(a: string, b: string): boolean {
-    return a.toLowerCase() === b.toLowerCase();
-  }
-
-  /**
    * Auto-join a member to a channel without notifications.
    * Used for default channel membership (e.g., #general).
    * @param memberName - The agent or user name to add
    * @param channel - The channel to join (e.g., '#general')
    */
   autoJoinChannel(memberName: string, channel: string, options?: { persist?: boolean }): void {
-    // Get or create channel
-    let members = this.channels.get(channel);
-    if (!members) {
-      members = new Set();
-      this.channels.set(channel, members);
-    }
-
-    // Check if already a member
-    const added = this.addChannelMember(channel, memberName, { persist: options?.persist });
-    if (added) {
-      routerLog.debug(`Auto-joined ${memberName} to ${channel}`);
-    }
-  }
-
-  private addChannelMember(
-    channel: string,
-    memberName: string,
-    options?: { persist?: boolean }
-  ): boolean {
-    let members = this.channels.get(channel);
-    if (!members) {
-      members = new Set();
-      this.channels.set(channel, members);
-    }
-    // Case-insensitive check for existing membership
-    const existingMember = this.findMemberInSet(members, memberName);
-    if (existingMember) {
-      return false;
-    }
-    members.add(memberName);
-
-    const memberChannelSet = this.memberChannels.get(memberName) ?? new Set();
-    memberChannelSet.add(channel);
-    this.memberChannels.set(memberName, memberChannelSet);
-
-    if (options?.persist ?? true) {
-      this.persistChannelMembership(channel, memberName, 'join');
-    }
-
-    return true;
-  }
-
-  private removeChannelMember(
-    channel: string,
-    memberName: string,
-    options?: { persist?: boolean }
-  ): boolean {
-    const members = this.channels.get(channel);
-    if (!members) {
-      return false;
-    }
-
-    // Case-insensitive lookup to find actual stored name
-    const actualMemberName = this.findMemberInSet(members, memberName);
-    if (!actualMemberName) {
-      return false;
-    }
-
-    members.delete(actualMemberName);
-    if (members.size === 0) {
-      this.channels.delete(channel);
-    }
-
-    // Also try case-insensitive for memberChannels cleanup
-    const memberChannelSet = this.memberChannels.get(actualMemberName) ?? this.memberChannels.get(memberName);
-    if (memberChannelSet) {
-      memberChannelSet.delete(channel);
-      if (memberChannelSet.size === 0) {
-        this.memberChannels.delete(actualMemberName);
-        this.memberChannels.delete(memberName); // Clean up both potential keys
-      }
-    }
-
-    if (options?.persist ?? true) {
-      this.persistChannelMembership(channel, actualMemberName, 'leave');
-    }
-
-    return true;
+    channelAutoJoin(this.getChannelContext(), memberName, channel, options);
   }
 
   handleMembershipUpdate(update: { channel: string; member: string; action: 'join' | 'leave' | 'invite' }) {
-    if (!update.channel || !update.member) {
-      return;
-    }
-
-    if (update.action === 'leave') {
-      this.removeChannelMember(update.channel, update.member, { persist: false });
-    } else {
-      this.addChannelMember(update.channel, update.member, { persist: false });
-    }
+    channelHandleMembershipUpdate(this.getChannelContext(), update);
   }
 
   /**
@@ -1856,70 +1336,6 @@ export class Router {
    * Uses silent/admin mode to avoid spamming join notifications.
    */
   async autoRejoinChannelsForAgent(agentName: string): Promise<void> {
-    const channelsToJoin = new Set<string>();
-
-    // Query cloud DB if available
-    if (this.channelMembershipStore?.loadMembershipsForAgent) {
-      try {
-        const cloudMemberships = await this.channelMembershipStore.loadMembershipsForAgent(agentName);
-        for (const membership of cloudMemberships) {
-          channelsToJoin.add(membership.channel);
-        }
-        if (cloudMemberships.length > 0) {
-          routerLog.debug(`Found ${cloudMemberships.length} channel memberships for ${agentName} in cloud DB`);
-        }
-      } catch (err) {
-        routerLog.error('Failed to query cloud DB for channel memberships', {
-          agentName,
-          error: String(err),
-        });
-      }
-    }
-
-    // Query SQLite storage if available
-    if (this.storage?.getChannelMembershipsForAgent) {
-      try {
-        const sqliteMemberships = await this.storage.getChannelMembershipsForAgent(agentName);
-        for (const channel of sqliteMemberships) {
-          channelsToJoin.add(channel);
-        }
-        if (sqliteMemberships.length > 0) {
-          routerLog.debug(`Found ${sqliteMemberships.length} channel memberships for ${agentName} in SQLite`);
-        }
-      } catch (err) {
-        routerLog.error('Failed to query SQLite for channel memberships', {
-          agentName,
-          error: String(err),
-        });
-      }
-    }
-
-    if (channelsToJoin.size === 0) {
-      routerLog.debug(`No persisted channel memberships found for ${agentName}`);
-      return;
-    }
-
-    // Rejoin channels silently (don't notify other members)
-    let rejoinedCount = 0;
-    for (const channel of channelsToJoin) {
-      // Skip if already in channel (handles deduplication)
-      const members = this.channels.get(channel);
-      if (members && this.findMemberInSet(members, agentName)) {
-        routerLog.debug(`${agentName} already in ${channel}, skipping auto-rejoin`);
-        continue;
-      }
-
-      // Add to channel without persisting (already persisted) or notifying
-      const added = this.addChannelMember(channel, agentName, { persist: false });
-      if (added) {
-        rejoinedCount++;
-      }
-    }
-
-    if (rejoinedCount > 0) {
-      routerLog.info(`Auto-rejoined ${agentName} to ${rejoinedCount} channels`, {
-        channels: Array.from(channelsToJoin),
-      });
-    }
+    return channelAutoRejoin(this.getChannelContext(), agentName);
   }
 }

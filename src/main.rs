@@ -29,23 +29,15 @@ use tokio::{
 use uuid::Uuid;
 
 use relay_broker::{
-    auth::{AuthClient, CredentialStore},
-    control::{can_release_child, is_human_sender},
-    dedup::DedupCache,
-    message_bridge::{map_ws_broker_command, map_ws_event},
     protocol::{AgentRuntime, AgentSpec, ProtocolEnvelope, RelayDelivery, PROTOCOL_VERSION},
     pty::PtySession,
-    relaycast_ws::{RelaycastHttpClient, RelaycastWsClient, WsControl},
-    snippets::ensure_relaycast_mcp_config,
     telemetry::{TelemetryClient, TelemetryEvent},
-    types::{BrokerCommandEvent, BrokerCommandPayload, SenderKind},
 };
 
 use spawner::{terminate_child, Spawner};
 
 const DEFAULT_DELIVERY_RETRY_MS: u64 = 1_000;
 const MAX_DELIVERY_RETRIES: u32 = 10;
-const DEFAULT_RELAYCAST_BASE_URL: &str = "https://api.relaycast.dev";
 
 #[derive(Debug, Parser)]
 #[command(name = "agent-relay")]
@@ -60,8 +52,8 @@ enum Commands {
     Init(InitCommand),
     Pty(PtyCommand),
     Headless(HeadlessCommand),
-    /// Listen mode: connect to Relaycast WS and log events without wrapping a CLI.
-    /// Useful for monitoring or running as a spawn-only hub.
+    /// Listen mode: run an HTTP API for spawning/releasing agents.
+    /// Useful for running as a spawn-only hub.
     Listen(ListenCommand),
     /// Internal: wraps a CLI in a PTY with interactive passthrough.
     /// Used by the SDK — not for direct user invocation.
@@ -149,7 +141,6 @@ struct PersistedAgent {
 
 #[derive(Debug)]
 struct RuntimePaths {
-    creds: PathBuf,
     state: PathBuf,
     pending: PathBuf,
     /// Held for process lifetime to prevent concurrent broker instances.
@@ -157,16 +148,6 @@ struct RuntimePaths {
     _lock: std::fs::File,
 }
 
-/// Shared Relaycast connection state used by run_init, run_listen, and run_wrap.
-struct RelaySession {
-    http_base: String,
-    relay_workspace_key: String,
-    self_agent_id: String,
-    self_names: HashSet<String>,
-    self_agent_ids: HashSet<String>,
-    ws_inbound_rx: mpsc::Receiver<Value>,
-    ws_control_tx: mpsc::Sender<WsControl>,
-}
 
 /// Build the standard env-var array passed to every spawned child agent.
 fn spawn_env_vars<'a>(
@@ -184,110 +165,6 @@ fn spawn_env_vars<'a>(
     ]
 }
 
-struct RelaySessionOptions<'a> {
-    paths: &'a RuntimePaths,
-    requested_name: &'a str,
-    channels: Vec<String>,
-    strict_name: bool,
-    /// Read .mcp.json for additional self-name identities
-    read_mcp_identity: bool,
-    /// Write relaycast server entry to .mcp.json
-    ensure_mcp_config: bool,
-    runtime_cwd: &'a Path,
-}
-
-async fn connect_relay(opts: RelaySessionOptions<'_>) -> Result<RelaySession> {
-    let http_base = std::env::var("RELAYCAST_BASE_URL")
-        .ok()
-        .or_else(|| std::env::var("RELAY_BASE_URL").ok())
-        .unwrap_or_else(|| DEFAULT_RELAYCAST_BASE_URL.to_string());
-    let ws_base = std::env::var("RELAYCAST_WS_URL")
-        .unwrap_or_else(|_| derive_ws_base_url_from_http(&http_base));
-
-    let auth = AuthClient::new(
-        http_base.clone(),
-        CredentialStore::new(opts.paths.creds.clone()),
-    );
-    let session = auth
-        .startup_session_with_options(Some(opts.requested_name), opts.strict_name)
-        .await
-        .context("failed to initialize relaycast session")?;
-    let relay_workspace_key = session.credentials.api_key.clone();
-    let self_agent_id = session.credentials.agent_id.clone();
-
-    let agent_name = session
-        .credentials
-        .agent_name
-        .clone()
-        .unwrap_or_else(|| opts.requested_name.to_string());
-    if agent_name != opts.requested_name {
-        eprintln!(
-            "[agent-relay] registered as '{}' (requested '{}')",
-            agent_name, opts.requested_name
-        );
-    }
-
-    if opts.ensure_mcp_config {
-        if let Err(error) = ensure_relaycast_mcp_config(
-            opts.runtime_cwd,
-            Some(relay_workspace_key.as_str()),
-            Some(http_base.as_str()),
-            None, // Don't hardcode agent name — each child inherits RELAY_AGENT_NAME via env
-        ) {
-            tracing::warn!("failed to ensure .mcp.json: {error}");
-        }
-    }
-
-    let mut self_names = HashSet::new();
-    self_names.insert(agent_name.clone());
-    self_names.insert(opts.requested_name.to_string());
-    if opts.read_mcp_identity {
-        if let Ok(mcp_json) = std::fs::read_to_string(opts.runtime_cwd.join(".mcp.json")) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&mcp_json) {
-                if let Some(mcp_name) = parsed
-                    .pointer("/mcpServers/relaycast/env/RELAY_AGENT_NAME")
-                    .and_then(Value::as_str)
-                {
-                    if !mcp_name.is_empty() {
-                        self_names.insert(mcp_name.to_string());
-                    }
-                }
-            }
-        }
-    }
-    tracing::debug!(self_names = ?self_names, "echo filter identities");
-
-    let mut self_agent_ids = HashSet::new();
-    self_agent_ids.insert(self_agent_id.clone());
-
-    let (ws_inbound_tx, ws_inbound_rx) = mpsc::channel(512);
-    let (ws_control_tx, ws_control_rx) = mpsc::channel(8);
-    let ws = RelaycastWsClient::new(
-        ws_base,
-        auth,
-        session.token,
-        session.credentials,
-        opts.channels,
-    );
-    tokio::spawn(async move {
-        ws.run(
-            ws_inbound_tx,
-            ws_control_rx,
-            relay_broker::events::EventEmitter::new(false),
-        )
-        .await;
-    });
-
-    Ok(RelaySession {
-        http_base,
-        relay_workspace_key,
-        self_agent_id,
-        self_names,
-        self_agent_ids,
-        ws_inbound_rx,
-        ws_control_tx,
-    })
-}
 
 #[derive(Debug)]
 struct WorkerHandle {
@@ -776,47 +653,7 @@ async fn run_init(cmd: InitCommand, telemetry: TelemetryClient) -> Result<()> {
         state.save(&paths.state)?;
     }
 
-    if std::env::var("AGENT_RELAY_DISABLE_RELAYCAST").is_ok() {
-        anyhow::bail!(
-            "AGENT_RELAY_DISABLE_RELAYCAST is no longer supported; broker requires Relaycast"
-        );
-    }
-
-    let relay = connect_relay(RelaySessionOptions {
-        paths: &paths,
-        requested_name: &cmd.name,
-        channels: channels_from_csv(&cmd.channels),
-        strict_name: false,
-        read_mcp_identity: true,
-        ensure_mcp_config: true,
-        runtime_cwd: &runtime_cwd,
-    })
-    .await?;
-
-    let RelaySession {
-        http_base,
-        relay_workspace_key,
-        self_agent_id: _,
-        self_names,
-        self_agent_ids,
-        mut ws_inbound_rx,
-        ws_control_tx,
-    } = relay;
-
-    // Build HTTP client for forwarding messages to Relaycast REST API
-    let relaycast_http = {
-        let agent_name = self_names
-            .iter()
-            .next()
-            .cloned()
-            .unwrap_or_else(|| "broker".to_string());
-        RelaycastHttpClient::new(&http_base, &relay_workspace_key, agent_name)
-    };
-
-    let worker_env = vec![
-        ("RELAY_BASE_URL".to_string(), http_base.clone()),
-        ("RELAY_API_KEY".to_string(), relay_workspace_key),
-    ];
+    let worker_env: Vec<(String, String)> = Vec::new();
 
     let (sdk_out_tx, mut sdk_out_rx) = mpsc::channel::<ProtocolEnvelope<Value>>(1024);
     tokio::spawn(async move {
@@ -837,7 +674,6 @@ async fn run_init(cmd: InitCommand, telemetry: TelemetryClient) -> Result<()> {
     let mut sdk_lines = BufReader::new(tokio::io::stdin()).lines();
     let mut reap_tick = tokio::time::interval(Duration::from_millis(500));
     reap_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut dedup = DedupCache::new(Duration::from_secs(300), 8192);
     let delivery_retry_interval = delivery_retry_interval();
     let mut pending_deliveries = load_pending_deliveries(&paths.pending);
     if !pending_deliveries.is_empty() {
@@ -868,7 +704,6 @@ async fn run_init(cmd: InitCommand, telemetry: TelemetryClient) -> Result<()> {
                                 &mut pending_deliveries,
                                 &telemetry,
                                 &mut agent_spawn_count,
-                                Some(&relaycast_http),
                             ).await {
                             Ok(should_shutdown) => {
                                 if should_shutdown {
@@ -886,67 +721,6 @@ async fn run_init(cmd: InitCommand, telemetry: TelemetryClient) -> Result<()> {
                     Err(error) => {
                         let _ = send_error(&sdk_out_tx, None, "io_error", error.to_string(), true, None).await;
                         shutdown = true;
-                    }
-                }
-            }
-
-            ws_msg = ws_inbound_rx.recv() => {
-                if let Some(ws_msg) = ws_msg {
-                    if let Some(mapped) = map_ws_event(&ws_msg) {
-                        if !dedup.insert_if_new(&mapped.event_id, Instant::now()) {
-                            continue;
-                        }
-                        if self_names.contains(&mapped.from)
-                            || mapped.sender_agent_id.as_ref().is_some_and(|id| self_agent_ids.contains(id))
-                        {
-                            tracing::debug!(from = %mapped.from, sender_agent_id = ?mapped.sender_agent_id, "skipping self-echo in broker loop");
-                            continue;
-                        }
-
-                        let _ = send_event(
-                            &sdk_out_tx,
-                            json!({
-                                "kind": "relay_inbound",
-                                "event_id": mapped.event_id,
-                                "from": mapped.from,
-                                "target": mapped.target,
-                                "body": mapped.text,
-                                "thread_id": mapped.thread_id,
-                            }),
-                        ).await;
-
-                        telemetry.track(TelemetryEvent::MessageSend {
-                            is_broadcast: mapped.target.starts_with('#'),
-                            has_thread: mapped.thread_id.is_some(),
-                        });
-
-                        if mapped.target.starts_with('#') {
-                            let targets = workers.worker_names_for_channel_delivery(&mapped.target, &mapped.from);
-                            for worker_name in targets {
-                                if let Err(error) = queue_and_try_delivery(
-                                    &mut workers,
-                                    &mut pending_deliveries,
-                                    &worker_name,
-                                    &mapped,
-                                    delivery_retry_interval,
-                                ).await {
-                                    let _ = send_error(&sdk_out_tx, None, "delivery_failed", error.to_string(), true, Some(json!({"worker": worker_name}))).await;
-                                }
-                            }
-                        } else {
-                            let targets = workers.worker_names_for_direct_target(&mapped.target, &mapped.from);
-                            for worker_name in targets {
-                                if let Err(error) = queue_and_try_delivery(
-                                    &mut workers,
-                                    &mut pending_deliveries,
-                                    &worker_name,
-                                    &mapped,
-                                    delivery_retry_interval,
-                                ).await {
-                                    let _ = send_error(&sdk_out_tx, None, "delivery_failed", error.to_string(), true, Some(json!({"worker": worker_name}))).await;
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -1182,9 +956,6 @@ async fn run_init(cmd: InitCommand, telemetry: TelemetryClient) -> Result<()> {
     });
     telemetry.shutdown();
 
-    if let Err(error) = ws_control_tx.send(WsControl::Shutdown).await {
-        tracing::warn!(error = %error, "failed to send ws shutdown signal");
-    }
     pending_deliveries.clear();
     // Clean shutdown — remove pending file since nothing is pending
     let _ = std::fs::remove_file(&paths.pending);
@@ -1193,8 +964,7 @@ async fn run_init(cmd: InitCommand, telemetry: TelemetryClient) -> Result<()> {
     Ok(())
 }
 
-/// Listen mode: connect to Relaycast WS and log events without wrapping a CLI.
-/// Handles spawn/release commands from both WS events and an HTTP API.
+/// Listen mode: run an HTTP API for spawn/release/list without wrapping a CLI.
 /// The HTTP API (default port 3889) accepts spawn/release/list requests.
 /// Usage: `agent-relay listen --agent-name hub --channels general,ops --port 3889`
 async fn run_listen(cmd: ListenCommand, telemetry: TelemetryClient) -> Result<()> {
@@ -1217,35 +987,6 @@ async fn run_listen(cmd: ListenCommand, telemetry: TelemetryClient) -> Result<()
         requested_name, channel_list, api_port
     );
 
-    // --- Auth & Relaycast connection ---
-    let runtime_cwd = std::env::current_dir()?;
-    let paths = ensure_runtime_paths(&runtime_cwd)?;
-
-    let relay = connect_relay(RelaySessionOptions {
-        paths: &paths,
-        requested_name: &requested_name,
-        channels: channel_list,
-        strict_name: false,
-        read_mcp_identity: false,
-        ensure_mcp_config: false,
-        runtime_cwd: &runtime_cwd,
-    })
-    .await?;
-
-    let RelaySession {
-        http_base,
-        relay_workspace_key,
-        self_agent_id,
-        self_names,
-        self_agent_ids,
-        mut ws_inbound_rx,
-        ws_control_tx,
-    } = relay;
-
-    // Values for child agent env vars
-    let child_api_key = relay_workspace_key;
-    let child_base_url = http_base;
-
     // Spawner for child agents
     let mut spawner = Spawner::new();
 
@@ -1267,8 +1008,6 @@ async fn run_listen(cmd: ListenCommand, telemetry: TelemetryClient) -> Result<()
 
     eprintln!("[agent-relay] listening — press Ctrl-C to stop");
 
-    let mut dedup = DedupCache::new(Duration::from_secs(300), 8192);
-
     let mut reap_tick = tokio::time::interval(Duration::from_secs(5));
     reap_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -1283,7 +1022,7 @@ async fn run_listen(cmd: ListenCommand, telemetry: TelemetryClient) -> Result<()
             Some(req) = api_rx.recv() => {
                 match req {
                     ListenApiRequest::Spawn { name, cli, args, reply } => {
-                        let env_vars = spawn_env_vars(&name, &child_api_key, &child_base_url, &channels);
+                        let env_vars: [(&str, &str); 5] = spawn_env_vars(&name, "", "", &channels);
                         match spawner.spawn_wrap(&name, &cli, &args, &env_vars, Some("Dashboard")).await {
                             Ok(pid) => {
                                 agent_spawn_count += 1;
@@ -1324,102 +1063,6 @@ async fn run_listen(cmd: ListenCommand, telemetry: TelemetryClient) -> Result<()
                 }
             }
 
-            ws_msg = ws_inbound_rx.recv() => {
-                match ws_msg {
-                    Some(ws_msg) => {
-                        // Handle spawn/release broker commands from WS
-                        if let Some(cmd_event) = map_ws_broker_command(&ws_msg) {
-                            if !command_targets_self(&cmd_event, &self_agent_id) {
-                                tracing::debug!(
-                                    command = %cmd_event.command,
-                                    handler_agent_id = ?cmd_event.handler_agent_id,
-                                    self_agent_id = %self_agent_id,
-                                    "ignoring command event for a different handler"
-                                );
-                                continue;
-                            }
-                            match cmd_event.payload {
-                                BrokerCommandPayload::Spawn(ref params) => {
-                                    if params.name.is_empty() || params.cli.is_empty() {
-                                        tracing::error!("spawn command missing name or cli");
-                                        continue;
-                                    }
-                                    let env_vars = spawn_env_vars(&params.name, &child_api_key, &child_base_url, &channels);
-                                    match spawner.spawn_wrap(
-                                        &params.name, &params.cli, &params.args, &env_vars, Some(&cmd_event.invoked_by),
-                                    ).await {
-                                        Ok(pid) => {
-                                            agent_spawn_count += 1;
-                                            telemetry.track(TelemetryEvent::AgentSpawn {
-                                                cli: params.cli.clone(),
-                                                runtime: "pty".to_string(),
-                                            });
-                                            tracing::info!(child = %params.name, cli = %params.cli, pid = pid, invoked_by = %cmd_event.invoked_by, "spawned child agent");
-                                            eprintln!("[agent-relay] spawned child '{}' (pid {})", params.name, pid);
-                                        }
-                                        Err(error) => {
-                                            tracing::error!(child = %params.name, error = %error, "failed to spawn child agent");
-                                            eprintln!("[agent-relay] failed to spawn '{}': {}", params.name, error);
-                                        }
-                                    }
-                                }
-                                BrokerCommandPayload::Release(ref params) => {
-                                    let sender_is_human = is_human_sender(&cmd_event.invoked_by, SenderKind::Unknown);
-                                    let owner = spawner.owner_of(&params.name);
-                                    if can_release_child(owner, &cmd_event.invoked_by, sender_is_human) {
-                                        match spawner.release(&params.name, Duration::from_secs(2)).await {
-                                            Ok(()) => {
-                                                telemetry.track(TelemetryEvent::AgentRelease {
-                                                    cli: String::new(),
-                                                    release_reason: "ws_command".to_string(),
-                                                    lifetime_seconds: 0,
-                                                });
-                                                tracing::info!(child = %params.name, released_by = %cmd_event.invoked_by, "released child agent");
-                                                eprintln!("[agent-relay] released child '{}'", params.name);
-                                            }
-                                            Err(error) => {
-                                                tracing::error!(child = %params.name, error = %error, "failed to release child agent");
-                                                eprintln!("[agent-relay] failed to release '{}': {}", params.name, error);
-                                            }
-                                        }
-                                    } else {
-                                        tracing::warn!(child = %params.name, sender = %cmd_event.invoked_by, "release denied: sender is not owner or human");
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-
-                        // Log regular relay events
-                        if let Some(mapped) = map_ws_event(&ws_msg) {
-                            if !dedup.insert_if_new(&mapped.event_id, Instant::now()) {
-                                continue;
-                            }
-                            if self_names.contains(&mapped.from)
-                                || mapped.sender_agent_id.as_ref().is_some_and(|id| self_agent_ids.contains(id))
-                            {
-                                tracing::debug!(from = %mapped.from, sender_agent_id = ?mapped.sender_agent_id, "skipping self-echo in listen mode");
-                                continue;
-                            }
-                            eprintln!(
-                                "[relay] {} → {}: {}",
-                                mapped.from,
-                                mapped.target,
-                                if mapped.text.len() > 120 {
-                                    let boundary = floor_char_boundary(&mapped.text, 120);
-                                    format!("{}…", &mapped.text[..boundary])
-                                } else {
-                                    mapped.text.clone()
-                                }
-                            );
-                        }
-                    }
-                    None => {
-                        running = false;
-                    }
-                }
-            }
-
             _ = reap_tick.tick() => {
                 if let Ok(exited) = spawner.reap_exited().await {
                     for name in exited {
@@ -1444,9 +1087,6 @@ async fn run_listen(cmd: ListenCommand, telemetry: TelemetryClient) -> Result<()
 
     // Cleanup
     spawner.shutdown_all(Duration::from_secs(2)).await;
-    if let Err(e) = ws_control_tx.send(WsControl::Shutdown).await {
-        tracing::warn!(error = %e, "failed to send WS shutdown in listen cleanup");
-    }
 
     eprintln!("[agent-relay] listen session ended");
     Ok(())
@@ -1668,7 +1308,6 @@ async fn handle_sdk_frame(
     pending_deliveries: &mut HashMap<String, PendingDelivery>,
     telemetry: &TelemetryClient,
     agent_spawn_count: &mut u32,
-    relaycast_http: Option<&RelaycastHttpClient>,
 ) -> Result<bool> {
     let frame: ProtocolEnvelope<Value> =
         serde_json::from_str(line).context("request is not a valid protocol envelope")?;
@@ -1790,68 +1429,12 @@ async fn handle_sdk_frame(
                     }),
                 )
                 .await?;
-            } else if let Some(http) = relaycast_http {
-                // Target is not a local worker — forward via Relaycast REST API
-                let to = payload.to.clone();
-                let eid = event_id.clone();
-                match http.send(&to, &payload.text).await {
-                    Ok(()) => {
-                        tracing::info!(to = %to, event_id = %eid, "relaycast publish succeeded");
-                        send_ok(
-                            out_tx,
-                            frame.request_id,
-                            json!({
-                                "delivered": false,
-                                "relaycast_published": true,
-                                "to": to,
-                                "event_id": eid,
-                                "targets": [to],
-                            }),
-                        )
-                        .await?;
-                        send_event(
-                            out_tx,
-                            json!({
-                                "kind": "relaycast_published",
-                                "event_id": eid,
-                                "to": to,
-                                "target_type": if to.starts_with('#') { "channel" } else { "dm" },
-                            }),
-                        )
-                        .await?;
-                    }
-                    Err(e) => {
-                        tracing::warn!(to = %to, event_id = %eid, err = %e, "relaycast publish failed");
-                        send_error(
-                            out_tx,
-                            frame.request_id,
-                            "relaycast_publish_failed",
-                            format!("failed to publish to Relaycast: {e}"),
-                            true,
-                            None,
-                        )
-                        .await?;
-                        send_event(
-                            out_tx,
-                            json!({
-                                "kind": "relaycast_publish_failed",
-                                "event_id": eid,
-                                "to": to,
-                                "reason": e.to_string(),
-                            }),
-                        )
-                        .await?;
-                    }
-                }
             } else {
                 send_error(
                     out_tx,
                     frame.request_id,
                     "agent_not_found",
-                    format!(
-                        "no local worker named '{}' and no Relaycast connection",
-                        payload.to
-                    ),
+                    format!("no local worker named '{}'", payload.to),
                     false,
                     None,
                 )
@@ -1937,28 +1520,6 @@ async fn handle_sdk_frame(
             Ok(false)
         }
     }
-}
-
-async fn queue_and_try_delivery(
-    workers: &mut WorkerRegistry,
-    pending_deliveries: &mut HashMap<String, PendingDelivery>,
-    worker_name: &str,
-    mapped: &relay_broker::types::InboundRelayEvent,
-    retry_interval: Duration,
-) -> Result<()> {
-    queue_and_try_delivery_raw(
-        workers,
-        pending_deliveries,
-        worker_name,
-        &mapped.event_id,
-        &mapped.from,
-        &mapped.target,
-        &mapped.text,
-        mapped.thread_id.clone(),
-        mapped.priority.as_u8(),
-        retry_interval,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2256,27 +1817,6 @@ fn channels_from_csv(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn command_targets_self(cmd_event: &BrokerCommandEvent, self_agent_id: &str) -> bool {
-    match cmd_event.handler_agent_id.as_deref() {
-        Some(handler_id) => handler_id == self_agent_id,
-        None => {
-            tracing::warn!(
-                command = %cmd_event.command,
-                invoked_by = %cmd_event.invoked_by,
-                "command has no handler_agent_id; accepting by default (multi-broker setups should scope commands)"
-            );
-            true
-        }
-    }
-}
-
-fn env_flag_enabled(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_ascii_lowercase())
-        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
-}
-
 fn delivery_retry_interval() -> Duration {
     let ms = std::env::var("AGENT_RELAY_DELIVERY_RETRY_MS")
         .ok()
@@ -2320,16 +1860,14 @@ fn get_terminal_size() -> Option<(u16, u16)> {
 ///
 /// Auto-suggestions are rendered with reverse-video cursor + dim ghost text,
 /// and often include the "↵ send" hint.
-/// Extract Relaycast message IDs from MCP tool response output.
+/// Extract message IDs from MCP tool response output.
 ///
 /// When the agent sends a message via MCP (send_dm, send_message, etc.),
 /// the response JSON contains `"id": "<snowflake>"`. We extract these IDs
-/// and pre-seed the dedup cache so the WS echo of the same message is dropped.
-/// This is more robust than name-based filtering since it works regardless
-/// of what identity the MCP server registers with.
+/// and pre-seed the dedup cache so echoes of the same message are dropped.
 fn extract_mcp_message_ids(buffer: &str) -> Vec<String> {
     let mut ids = Vec::new();
-    // Match patterns like "id": "147310274064424960" (Relaycast snowflake IDs are 18-digit numbers)
+    // Match patterns like "id": "147310274064424960" (snowflake IDs are 18-digit numbers)
     let mut search_start = 0;
     while let Some(key_pos) = buffer[search_start..].find("\"id\"") {
         let abs_pos = search_start + key_pos + 4; // skip past "id"
@@ -2417,7 +1955,6 @@ fn ensure_runtime_paths(cwd: &Path) -> Result<RuntimePaths> {
                         // Successfully recovered — write our PID and return
                         write_pid_file(&pid_path)?;
                         return Ok(RuntimePaths {
-                            creds: root.join("relaycast.json"),
                             state: root.join("state.json"),
                             pending: root.join("pending.json"),
                             _lock: lock_file,
@@ -2436,7 +1973,6 @@ fn ensure_runtime_paths(cwd: &Path) -> Result<RuntimePaths> {
     write_pid_file(&pid_path)?;
 
     Ok(RuntimePaths {
-        creds: root.join("relaycast.json"),
         state: root.join("state.json"),
         pending: root.join("pending.json"),
         _lock: lock_file,
@@ -2457,17 +1993,6 @@ fn write_pid_file(path: &Path) -> Result<()> {
         .with_context(|| format!("failed persisting pid file to {}", path.display()))?;
     tracing::info!(pid = pid, path = %path.display(), "wrote broker PID file");
     Ok(())
-}
-
-fn derive_ws_base_url_from_http(http_base: &str) -> String {
-    let trimmed = http_base.trim();
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        trimmed.to_string()
-    }
 }
 
 impl BrokerState {
@@ -2541,7 +2066,7 @@ mod tests {
     use relay_broker::protocol::RelayDelivery;
 
     use super::{
-        channels_from_csv, delivery_retry_interval, derive_ws_base_url_from_http,
+        channels_from_csv, delivery_retry_interval,
         detect_bypass_permissions_prompt, drop_pending_for_worker, extract_mcp_message_ids,
         floor_char_boundary, format_injection, is_auto_suggestion, is_bypass_selection_menu,
         is_in_editor_mode, normalize_channel, strip_ansi, PendingDelivery, TerminalQueryParser,
@@ -2556,18 +2081,6 @@ mod tests {
     fn channel_normalization() {
         assert_eq!(normalize_channel("general"), "#general");
         assert_eq!(normalize_channel("#ops"), "#ops");
-    }
-
-    #[test]
-    fn ws_base_derivation() {
-        assert_eq!(
-            derive_ws_base_url_from_http("https://api.relaycast.dev"),
-            "wss://api.relaycast.dev"
-        );
-        assert_eq!(
-            derive_ws_base_url_from_http("http://localhost:8787"),
-            "ws://localhost:8787"
-        );
     }
 
     #[test]

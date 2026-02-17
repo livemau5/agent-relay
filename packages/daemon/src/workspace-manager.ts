@@ -8,6 +8,7 @@ import * as path from 'path';
 import { EventEmitter } from 'events';
 import { execSync } from 'child_process';
 import { createLogger } from '@agent-relay/resiliency';
+import { WorkspacesFileSchema } from '@agent-relay/protocol/schemas';
 import type {
   Workspace,
   WorkspaceStatus,
@@ -295,15 +296,21 @@ export class WorkspaceManager extends EventEmitter {
     }
 
     try {
-      const data = JSON.parse(fs.readFileSync(this.workspacesFile, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(this.workspacesFile, 'utf8'));
+      const result = WorkspacesFileSchema.safeParse(parsed);
+      if (!result.success) {
+        logger.error('Invalid workspaces file', { errors: result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ') });
+        return;
+      }
+      const data = result.data;
       if (Array.isArray(data.workspaces)) {
         for (const w of data.workspaces) {
           this.workspaces.set(w.id, {
             ...w,
             createdAt: new Date(w.createdAt),
             lastActiveAt: new Date(w.lastActiveAt),
-            status: 'inactive', // Reset status on load
-          });
+            status: 'inactive' as WorkspaceStatus, // Reset status on load
+          } as Workspace);
         }
       }
       this.activeWorkspaceId = data.activeWorkspaceId;

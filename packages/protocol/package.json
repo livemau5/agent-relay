@@ -30,6 +30,11 @@
       "types": "./dist/relay-pty-schemas.d.ts",
       "import": "./dist/relay-pty-schemas.js",
       "default": "./dist/relay-pty-schemas.js"
+    },
+    "./schemas": {
+      "types": "./dist/schemas.d.ts",
+      "import": "./dist/schemas.js",
+      "default": "./dist/schemas.js"
     }
   },
   "files": [
@@ -44,6 +49,9 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "dependencies": {
+    "zod": "^3.25.0"
   },
   "optionalDependencies": {
     "@msgpack/msgpack": "^3.0.0"

@@ -27,9 +27,9 @@ export async function handleRelayStatus(
   const connected = status.connected ? 'Yes' : 'No';
 
   let agentCount: string | number = 'unknown';
-  if (typeof (client as any).listAgents === 'function') {
+  if (typeof client.listAgents === 'function') {
     try {
-      const agents = await (client as any).listAgents({});
+      const agents = await client.listAgents({});
       agentCount = Array.isArray(agents) ? agents.length : 'unknown';
     } catch {
       agentCount = 'unknown';

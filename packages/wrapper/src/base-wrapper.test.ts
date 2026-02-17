@@ -32,7 +32,7 @@ vi.mock('./client.js', () => ({
 }));
 
 // Mock the continuity module
-vi.mock('@agent-relay/continuity', () => ({
+vi.mock('@agent-relay/hooks', () => ({
   getContinuityManager: vi.fn(() => mockContinuityManager),
   parseContinuityCommand: vi.fn(),
   hasContinuityCommand: vi.fn(() => false),

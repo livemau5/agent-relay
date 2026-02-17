@@ -16,6 +16,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as crypto from 'crypto';
 import { createLogger } from '@agent-relay/resiliency';
+import { CliCredentialSchema } from '@agent-relay/protocol/schemas';
 import {
   CLI_AUTH_CONFIG,
   stripAnsiCodes,
@@ -26,7 +27,7 @@ import {
   type CLIAuthConfig,
   type PromptHandler,
 } from '@agent-relay/config/cli-auth-config';
-import { getUserDirectoryService } from '@agent-relay/user-directory';
+import { getUserDirectoryService } from '@agent-relay/resiliency';
 import { findRelayPtyBinary as findRelayPtyBinaryUtil } from '@agent-relay/utils/relay-pty-path';
 
 // Get the directory where this module is located
@@ -810,7 +811,16 @@ async function extractCredentials(
 
   try {
     const content = await fs.readFile(credPath, 'utf8');
-    const creds = JSON.parse(content);
+    const rawCreds = JSON.parse(content);
+    const credResult = CliCredentialSchema.safeParse(rawCreds);
+    if (!credResult.success) {
+      logger.error('Invalid credential file format', { provider, errors: credResult.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ') });
+      return null;
+    }
+    // Validated as a JSON object; use original parsed value for provider-specific field access
+    // Use a permissive Record type for dynamic credential field access
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const creds = rawCreds as Record<string, any>;
 
     // Extract token based on provider
     if (provider === 'anthropic') {

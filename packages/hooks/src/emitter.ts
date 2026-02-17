@@ -79,6 +79,6 @@ export class HookEmitter {
   }
 
   private shouldStop(result: EmitterHandlerResult): boolean {
-    return typeof result === 'object' && result !== null && 'stop' in result && (result as any).stop === true;
+    return typeof result === 'object' && result !== null && 'stop' in result && (result as { stop?: boolean }).stop === true;
   }
 }

@@ -25,6 +25,7 @@ import {
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { AgentKeyPairSchema, AgentSigningConfigSchema } from '@agent-relay/protocol/schemas';
 
 // =============================================================================
 // Types
@@ -177,7 +178,13 @@ export function loadAgentKey(agentName: string, keyDir: string = DEFAULT_KEY_DIR
 
   try {
     const content = fs.readFileSync(keyPath, 'utf-8');
-    const key = JSON.parse(content) as AgentKeyPair;
+    const parsed = JSON.parse(content);
+    const result = AgentKeyPairSchema.safeParse(parsed);
+    if (!result.success) {
+      console.error(`[signing] Invalid key file for ${agentName}:`, result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; '));
+      return null;
+    }
+    const key = result.data as AgentKeyPair;
 
     // Check expiry
     if (key.expiresAt && Date.now() > key.expiresAt) {
@@ -694,9 +701,15 @@ export function loadSigningConfig(configPath?: string): AgentSigningConfig {
     if (fs.existsSync(p)) {
       try {
         const content = fs.readFileSync(p, 'utf-8');
-        const config = JSON.parse(content) as Partial<AgentSigningConfig>;
+        const parsed = JSON.parse(content);
+        const result = AgentSigningConfigSchema.safeParse(parsed);
+        if (!result.success) {
+          console.error(`[signing] Invalid config in ${p}:`, result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; '));
+          continue;
+        }
         console.log(`[signing] Loaded config from ${p}`);
-        return { ...DEFAULT_CONFIG, ...config };
+        // Validated structure; cast to full config type for union-typed fields
+        return { ...DEFAULT_CONFIG, ...(result.data as Partial<AgentSigningConfig>) };
       } catch (err) {
         console.error(`[signing] Failed to parse ${p}:`, err);
       }

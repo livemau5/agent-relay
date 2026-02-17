@@ -25,10 +25,10 @@ import { selectShadowCli } from './shadow-cli.js';
 // Get the directory where this module is located (for binary path resolution)
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-import { AgentPolicyService, type CloudPolicyFetcher } from '@agent-relay/policy';
+import { AgentPolicyService, type CloudPolicyFetcher } from '@agent-relay/config';
 import { buildClaudeArgs, findAgentConfig } from '@agent-relay/config/agent-config';
 import { composeForAgent, type AgentRole } from '@agent-relay/wrapper';
-import { getUserDirectoryService } from '@agent-relay/user-directory';
+import { getUserDirectoryService } from '@agent-relay/resiliency';
 import type {
   SpawnRequest,
   SpawnResult,
@@ -1050,8 +1050,9 @@ export class AgentSpawner {
               relayInstructions = `${composed.content}\n\n---\n\n${relayInstructions}`;
               if (debug) log.debug(`Composed role prompt for ${name} (role: ${role})`);
             }
-          } catch (err: any) {
-            log.warn(`Failed to compose role prompt for ${name}: ${err.message}`);
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            log.warn(`Failed to compose role prompt for ${name}: ${msg}`);
           }
         }
       }
@@ -1245,7 +1246,7 @@ export class AgentSpawner {
 
           // Hook up output events for live log streaming
           const outputListener = (data: string) => {
-            const broadcast = (global as any).__broadcastLogOutput;
+            const broadcast = (global as unknown as Record<string, unknown>).__broadcastLogOutput as ((agentName: string, data: string) => void) | undefined;
             if (broadcast) {
               broadcast(name, data);
             }
@@ -1402,7 +1403,7 @@ export class AgentSpawner {
       // Hook up output events for live log streaming
       const outputListener = (data: string) => {
         // Broadcast to any connected WebSocket clients via global function
-        const broadcast = (global as any).__broadcastLogOutput;
+        const broadcast = (global as unknown as Record<string, unknown>).__broadcastLogOutput as ((agentName: string, data: string) => void) | undefined;
         if (broadcast) {
           broadcast(name, data);
         }
@@ -1504,10 +1505,11 @@ export class AgentSpawner {
               // Delivery failed - safe to retry
               throw new Error('Task injection returned false - delivery failed');
             }
-          } catch (err: any) {
+          } catch (err: unknown) {
             // Log retry attempts at DEBUG level to avoid terminal noise
             // Only the final summary (if all attempts fail) is logged at ERROR level
-            log.debug(`Attempt ${attempt}/${maxRetries}: Error injecting task for ${name}: ${err.message}`);
+            const msg = err instanceof Error ? err.message : String(err);
+            log.debug(`Attempt ${attempt}/${maxRetries}: Error injecting task for ${name}: ${msg}`);
             if (attempt < maxRetries) {
               await sleep(retryDelayMs);
             }
@@ -1566,14 +1568,14 @@ export class AgentSpawner {
         name,
         pid: pty.pid,
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       const tracedError = createTraceableError('Agent spawn failed', {
         agentName: name,
         cli,
         task: task?.substring(0, 100),
       }, err instanceof Error ? err : undefined);
       log.error(tracedError.logMessage);
-      if (debug) log.debug('Full error', { error: err?.stack || String(err) });
+      if (debug) log.debug('Full error', { error: err instanceof Error ? err.stack : String(err) });
       // Clear spawning flag since spawn failed
       if (this.onClearSpawning) {
         this.onClearSpawning(name);
@@ -1636,8 +1638,9 @@ export class AgentSpawner {
       shadowSelection = await selectShadowCli(primary.command || 'claude', {
         preferredShadowCli: shadow.command,
       });
-    } catch (err: any) {
-      log.warn(`Shadow CLI selection failed for ${shadow.name}: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.warn(`Shadow CLI selection failed for ${shadow.name}: ${msg}`);
     }
 
     if (debug) {
@@ -1749,8 +1752,9 @@ export class AgentSpawner {
       log.info(`Released ${name}`);
 
       return true;
-    } catch (err: any) {
-      log.error(`Failed to release ${name}: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.error(`Failed to release ${name}: ${msg}`);
       // Still unbind and remove from tracking
       this.unbindListeners(worker.pty, worker.listeners);
       this.activeWorkers.delete(name);
@@ -1973,8 +1977,9 @@ export class AgentSpawner {
       // Case-insensitive check to match router behavior
       const lowerName = name.toLowerCase();
       return agents.some((a) => typeof a === 'string' && a.toLowerCase() === lowerName);
-    } catch (err: any) {
-      log.error('Failed to read connected-agents.json', { error: err.message, path: this.agentsPath });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.error('Failed to read connected-agents.json', { error: msg, path: this.agentsPath });
       return false;
     }
   }
@@ -1994,8 +1999,9 @@ export class AgentSpawner {
       const agent = agents.find((entry: { name?: string; lastSeen?: string }) => typeof entry?.name === 'string' && entry.name.toLowerCase() === lowerName);
       if (!agent?.lastSeen) return false;
       return Date.now() - new Date(agent.lastSeen).getTime() <= AgentSpawner.ONLINE_THRESHOLD_MS;
-    } catch (err: any) {
-      log.error('Failed to read agents.json', { error: err.message });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.error('Failed to read agents.json', { error: msg });
       return false;
     }
   }
@@ -2019,8 +2025,9 @@ export class AgentSpawner {
       }));
 
       fs.writeFileSync(this.workersPath, JSON.stringify({ workers }, null, 2));
-    } catch (err: any) {
-      log.error('Failed to save workers metadata', { error: err.message });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.error('Failed to save workers metadata', { error: msg });
     }
   }
 

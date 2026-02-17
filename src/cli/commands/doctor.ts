@@ -1,8 +1,18 @@
+import type { Command } from 'commander';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { getProjectPaths } from '@agent-relay/config';
 import { getStorageConfigFromEnv } from '@agent-relay/storage/adapter';
+
+export function registerDoctorCommand(program: Command): void {
+  program
+    .command('doctor')
+    .description('Diagnose storage issues and provide remediation steps')
+    .action(async () => {
+      await runDoctor();
+    });
+}
 
 type SqliteDriver = 'better-sqlite3' | 'node';
 
@@ -33,7 +43,7 @@ interface InstallationStatus {
 
 interface DiagnosticDb {
   exec: (sql: string) => void;
-  prepare: (sql: string) => { run: (...params: any[]) => unknown; get: (...params: any[]) => any };
+  prepare: (sql: string) => { run: (...params: unknown[]) => unknown; get: (...params: unknown[]) => unknown };
   close?: () => void;
 }
 
@@ -86,7 +96,7 @@ async function checkBetterSqlite3(): Promise<CheckResult> {
   try {
     // Use dynamic import for better-sqlite3
     const mod = await import('better-sqlite3');
-    const DatabaseCtor: any = (mod as any).default ?? mod;
+    const DatabaseCtor = ((mod as Record<string, unknown>).default ?? mod) as new (path: string) => DiagnosticDb;
     // Quick sanity check to ensure native binding works
     const db = new DatabaseCtor(':memory:');
     db.prepare('SELECT 1').get();
@@ -143,7 +153,7 @@ async function checkNodeSqlite(): Promise<CheckResult> {
   }
 
   try {
-    const mod: any = require('node:sqlite');
+    const mod = require('node:sqlite') as { DatabaseSync: new (path: string) => DiagnosticDb };
     const db = new mod.DatabaseSync(':memory:');
     db.exec('SELECT 1');
     db.close?.();
@@ -286,9 +296,10 @@ async function checkDiskSpace(dataDir: string): Promise<CheckResult> {
       ok: true,
       message: `${formatBytes(freeBytes)} available`,
     };
-  } catch (err: any) {
-    const message = typeof err?.message === 'string' ? err.message.toLowerCase() : '';
-    if (err?.code === 'ERR_METHOD_NOT_IMPLEMENTED' || message.includes('not implemented')) {
+  } catch (err: unknown) {
+    const errObj = err instanceof Error ? err : null;
+    const message = errObj?.message?.toLowerCase() ?? '';
+    if ((errObj as NodeJS.ErrnoException | null)?.code === 'ERR_METHOD_NOT_IMPLEMENTED' || message.includes('not implemented')) {
       return {
         name: 'Disk space',
         ok: true,
@@ -306,15 +317,15 @@ async function checkDiskSpace(dataDir: string): Promise<CheckResult> {
 
 async function openDiagnosticDb(dbPath: string, driver: SqliteDriver): Promise<DiagnosticDb> {
   if (driver === 'node') {
-    const mod: any = require('node:sqlite');
+    const mod = require('node:sqlite') as { DatabaseSync: new (path: string) => DiagnosticDb };
     const db = new mod.DatabaseSync(dbPath);
-    return db as DiagnosticDb;
+    return db;
   }
 
   const mod = await import('better-sqlite3');
-  const DatabaseCtor: any = (mod as any).default ?? mod;
-  const db: any = new DatabaseCtor(dbPath);
-  return db as DiagnosticDb;
+  const DatabaseCtor = ((mod as Record<string, unknown>).default ?? mod) as new (path: string) => DiagnosticDb;
+  const db = new DatabaseCtor(dbPath);
+  return db;
 }
 
 async function checkWriteTest(
@@ -485,7 +496,7 @@ function readInstallationStatus(dataDir: string): InstallationStatus {
       timestamp: map['timestamp'],
       fallback: map['fallback'],
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
     return {
       found: false,
       path: statusPath,

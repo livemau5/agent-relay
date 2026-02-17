@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import type net from 'node:net';
+import { AuthConfigFileSchema } from '@agent-relay/protocol/schemas';
 
 /**
  * Peer credentials extracted from Unix socket (SO_PEERCRED)
@@ -95,9 +96,14 @@ export function loadAuthConfig(configPath?: string): AuthConfig {
     if (fs.existsSync(p)) {
       try {
         const content = fs.readFileSync(p, 'utf-8');
-        const config = JSON.parse(content) as Partial<AuthConfig>;
+        const parsed = JSON.parse(content);
+        const result = AuthConfigFileSchema.safeParse(parsed);
+        if (!result.success) {
+          console.error(`[auth] Invalid config in ${p}:`, result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; '));
+          continue;
+        }
         console.log(`[auth] Loaded config from ${p}`);
-        return { ...DEFAULT_AUTH_CONFIG, ...config };
+        return { ...DEFAULT_AUTH_CONFIG, ...result.data };
       } catch (err) {
         console.error(`[auth] Failed to parse ${p}:`, err);
       }
@@ -123,7 +129,7 @@ export function getPeerCredentials(socket: net.Socket): PeerCredentials | null {
     // On Linux, we need to use getsockopt with SO_PEERCRED
     // This requires native bindings or a child process call
 
-    const fd = (socket as any)._handle?.fd;
+    const fd = (socket as unknown as { _handle?: { fd?: number } })._handle?.fd;
     if (fd === undefined || fd < 0) {
       return null;
     }

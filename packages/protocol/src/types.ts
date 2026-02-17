@@ -68,7 +68,7 @@ export type MessageType =
   // Messages query (for dashboard)
   | 'MESSAGES_QUERY'
   | 'MESSAGES_RESPONSE'
-  // Consensus types
+  // Consensus types (unused — consensus removed in Phase 1C, kept for protocol compat)
   | 'PROPOSAL_CREATE'
   | 'VOTE';
 
@@ -869,7 +869,7 @@ export type MetricsEnvelope = Envelope<MetricsPayload>;
 export type MetricsResponseEnvelope = Envelope<MetricsResponsePayload>;
 
 // =============================================================================
-// Consensus Types
+// Consensus Types (unused — consensus removed in Phase 1C, kept for protocol compat)
 // =============================================================================
 
 export type ConsensusType =

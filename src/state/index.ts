@@ -1,4 +1,8 @@
 /**
- * @deprecated Import from '@agent-relay/state' instead.
+ * @deprecated Import from '@agent-relay/wrapper' instead.
  */
-export * from '@agent-relay/state';
+export {
+  AgentStateManager,
+  parseStateFromOutput,
+  type AgentState,
+} from '@agent-relay/wrapper';

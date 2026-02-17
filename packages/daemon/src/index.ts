@@ -9,7 +9,7 @@
  * - Connection management and heartbeat
  * - Agent registry for discovery
  * - Multi-workspace orchestration (dashboard-first mode)
- * - Enhanced features (consensus, signing, reliability)
+ * - Enhanced features (signing, reliability)
  */
 
 // Core daemon infrastructure (per-project)
@@ -25,11 +25,9 @@ export * from './orchestrator.js';
 export * from './workspace-manager.js';
 export * from './agent-manager.js';
 
-// Enhanced features (performance, reliability, coordination)
+// Enhanced features (performance, reliability)
 export * from './enhanced-features.js';
 export * from './agent-signing.js';
-export * from './consensus.js';
-export * from './consensus-integration.js';
 
 // CLI authentication (OAuth flows for workspace CLIs)
 export {

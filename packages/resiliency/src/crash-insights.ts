@@ -561,21 +561,21 @@ export class CrashInsightsService extends EventEmitter {
       if (fs.existsSync(this.persistPath)) {
         const data = fs.readFileSync(this.persistPath, 'utf-8');
         const parsed = JSON.parse(data);
-        this.crashes = parsed.crashes.map((c: any) => ({
+        this.crashes = parsed.crashes.map((c: Record<string, unknown>) => ({
           ...c,
-          crashTime: new Date(c.crashTime),
+          crashTime: new Date(c.crashTime as string),
           memoryContext: {
-            ...c.memoryContext,
-            crashTime: new Date(c.memoryContext.crashTime),
-            lastKnownMemory: c.memoryContext.lastKnownMemory
+            ...(c.memoryContext as Record<string, unknown>),
+            crashTime: new Date((c.memoryContext as Record<string, unknown>).crashTime as string),
+            lastKnownMemory: (c.memoryContext as Record<string, unknown>).lastKnownMemory
               ? {
-                  ...c.memoryContext.lastKnownMemory,
-                  timestamp: new Date(c.memoryContext.lastKnownMemory.timestamp),
+                  ...((c.memoryContext as Record<string, unknown>).lastKnownMemory as Record<string, unknown>),
+                  timestamp: new Date(((c.memoryContext as Record<string, unknown>).lastKnownMemory as Record<string, unknown>).timestamp as string),
                 }
               : null,
-            recentHistory: c.memoryContext.recentHistory.map((h: any) => ({
+            recentHistory: ((c.memoryContext as Record<string, unknown>).recentHistory as Record<string, unknown>[]).map((h: Record<string, unknown>) => ({
               ...h,
-              timestamp: new Date(h.timestamp),
+              timestamp: new Date(h.timestamp as string),
             })),
           },
         }));

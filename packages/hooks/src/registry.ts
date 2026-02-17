@@ -17,7 +17,6 @@ import type {
   LifecycleHookEvent,
   PatternHandler,
   HooksConfig,
-  HooksMemoryConfig,
   SessionStartContext,
   SessionEndContext,
   OutputContext,
@@ -179,68 +178,7 @@ export class HookRegistry {
       this.idleTimeout = config.idleTimeout;
     }
 
-    // Register memory hooks if configured
-    if (config.memory) {
-      this.registerMemoryHooksFromConfig(config.memory);
-    }
-  }
-
-  /**
-   * Register memory hooks from configuration
-   */
-  private async registerMemoryHooksFromConfig(
-    config: HooksMemoryConfig | boolean
-  ): Promise<void> {
-    const loadMemory = async () => import('@agent-relay/memory');
-
-    try {
-      const { createMemoryHooks } = await loadMemory();
-
-      // Handle boolean config (true = use defaults)
-      if (config === true || config === false) {
-        if (!config) return; // false means disabled
-        const hooks = createMemoryHooks({
-          agentId: this.agentId,
-          projectId: this.projectId,
-        });
-        this.registerLifecycleHooks(hooks);
-        return;
-      }
-
-      // Handle object config
-      const hooks = createMemoryHooks({
-        config: {
-          type: config.type,
-          apiKey: config.apiKey,
-          endpoint: config.endpoint,
-        },
-        agentId: this.agentId,
-        projectId: this.projectId,
-        injectOnStart: config.injectOnStart,
-        maxStartMemories: config.maxStartMemories,
-        promptOnEnd: config.promptOnEnd,
-        autoSave: config.autoSave,
-        autoSaveOnEnd: config.autoSaveOnEnd,
-      });
-
-      this.registerLifecycleHooks(hooks);
-    } catch (error) {
-      console.error('[hooks] Failed to register memory hooks:', error);
-    }
-  }
-
-  /**
-   * Register memory hooks with custom options
-   */
-  async registerMemoryHooks(options?: {
-    type?: string;
-    apiKey?: string;
-    injectOnStart?: boolean;
-    promptOnEnd?: boolean;
-    autoSave?: boolean;
-    autoSaveOnEnd?: boolean;
-  }): Promise<void> {
-    await this.registerMemoryHooksFromConfig(options ?? {});
+    // Memory hooks have been removed (memory package deleted)
   }
 
   /**

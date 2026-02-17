@@ -9,3 +9,4 @@ export * from './model-mapping.js';
 export * from './model-commands.js';
 export * from './relay-pty-path.js';
 export * from './client-helpers.js';
+export * from './context-compaction.js';

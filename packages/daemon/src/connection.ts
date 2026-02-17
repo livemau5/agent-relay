@@ -22,6 +22,7 @@ import {
   PROTOCOL_VERSION,
 } from '@agent-relay/protocol/types';
 import { encodeFrameLegacy as encodeFrame, FrameParser } from '@agent-relay/protocol/framing';
+import { validateLooseEnvelope } from '@agent-relay/protocol/schemas';
 import { DEFAULT_CONNECTION_CONFIG } from '@agent-relay/config/relay-config';
 
 export type ConnectionState = 'CONNECTING' | 'HANDSHAKING' | 'ACTIVE' | 'CLOSING' | 'CLOSED' | 'ERROR';
@@ -196,6 +197,16 @@ export class Connection {
     try {
       const frames = this.parser.push(data);
       for (const frame of frames) {
+        // Validate envelope structure at the trust boundary
+        const validation = validateLooseEnvelope(frame);
+        if (!validation.success) {
+          console.error('[connection] Invalid envelope from %s: %s',
+            this._agentName ?? this.id,
+            validation.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ')
+          );
+          this.sendError('BAD_REQUEST', 'Invalid envelope structure', false);
+          continue;
+        }
         this.processFrame(frame).catch((err) => {
           this.sendError('BAD_REQUEST', `Frame error: ${err}`, true);
           this.close();
@@ -282,8 +293,9 @@ export class Connection {
           } else {
             this.sendError('RESUME_TOO_OLD', 'Resume token rejected; starting new session', false);
           }
-        } catch (err: any) {
-          this.sendError('RESUME_TOO_OLD', `Resume validation failed: ${err?.message ?? err}`, false);
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.sendError('RESUME_TOO_OLD', `Resume validation failed: ${msg}`, false);
         }
       } else {
         this.sendError('RESUME_TOO_OLD', 'Session resume not configured; starting new session', false);

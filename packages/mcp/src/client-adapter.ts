@@ -1,6 +1,5 @@
-import { RelayClient as SdkRelayClient, type AckPayload, type AgentInfo, type HealthResponsePayload, type InboxMessage, type MetricsResponsePayload, type MessagesResponsePayload, type SpawnResult, type ReleaseResultPayload } from '@agent-relay/sdk';
-import { PROTOCOL_VERSION, type Envelope } from '@agent-relay/protocol';
-import { randomUUID } from 'node:crypto';
+import { RelayClient as SdkRelayClient, type AckPayload, type AgentInfo, type HealthResponsePayload, type InboxMessage, type MetricsResponsePayload, type MessagesResponsePayload, type SpawnResult, type ReleaseResultPayload, type ClientState } from '@agent-relay/sdk';
+import type { PayloadKind, SpeakOnTrigger } from '@agent-relay/protocol';
 
 export type QueryMessage = MessagesResponsePayload['messages'][number];
 export type HealthResponse = HealthResponsePayload;
@@ -37,16 +36,6 @@ export interface RelayClient {
 
   bindAsShadow(primaryAgent: string, options?: { speakOn?: string[] }): Promise<{ success: boolean; error?: string }>;
   unbindAsShadow(primaryAgent: string): Promise<{ success: boolean; error?: string }>;
-
-  createProposal(options: {
-    id: string;
-    description: string;
-    options: string[];
-    votingMethod?: string;
-    deadline?: number;
-  }): Promise<{ success: boolean; error?: string }>;
-
-  vote(options: { proposalId: string; vote: string; reason?: string }): Promise<{ success: boolean; error?: string }>;
 
   getStatus(): Promise<{
     connected: boolean;
@@ -94,7 +83,7 @@ export interface RelayClientAdapterOptions {
 }
 
 async function ensureReady(client: SdkRelayClient): Promise<void> {
-  if ((client as any).state !== 'READY') {
+  if (client.state !== 'READY') {
     await client.connect();
   }
 }
@@ -110,7 +99,7 @@ export function createRelayClientAdapter(client: SdkRelayClient, ctx: RelayClien
   return {
     async send(to, message, opts = {}) {
       await ensureReady(client);
-      const ok = client.sendMessage(to, message, (opts.kind as any) ?? 'message', opts.data, opts.thread);
+      const ok = client.sendMessage(to, message, (opts.kind as PayloadKind) ?? 'message', opts.data, opts.thread);
       if (!ok) throw new Error('Failed to send message');
     },
 
@@ -119,14 +108,14 @@ export function createRelayClientAdapter(client: SdkRelayClient, ctx: RelayClien
       return client.sendAndWait(to, message, {
         thread: opts.thread,
         timeoutMs: opts.timeoutMs,
-        kind: opts.kind as any,
+        kind: opts.kind as PayloadKind,
         data: opts.data,
       });
     },
 
     async broadcast(message, opts = {}) {
       await ensureReady(client);
-      const ok = client.broadcast(message, (opts.kind as any) ?? 'message', opts.data);
+      const ok = client.broadcast(message, (opts.kind as PayloadKind) ?? 'message', opts.data);
       if (!ok) throw new Error('Failed to broadcast message');
     },
 
@@ -174,7 +163,7 @@ export function createRelayClientAdapter(client: SdkRelayClient, ctx: RelayClien
 
     async bindAsShadow(primaryAgent, opts = {}) {
       await ensureReady(client);
-      const ok = client.bindAsShadow(primaryAgent, { speakOn: opts.speakOn as any });
+      const ok = client.bindAsShadow(primaryAgent, { speakOn: opts.speakOn as SpeakOnTrigger[] | undefined });
       return boolResult(ok, 'bind as shadow');
     },
 
@@ -182,44 +171,6 @@ export function createRelayClientAdapter(client: SdkRelayClient, ctx: RelayClien
       await ensureReady(client);
       const ok = client.unbindAsShadow(primaryAgent);
       return boolResult(ok, 'unbind shadow');
-    },
-
-    async createProposal(opts) {
-      await ensureReady(client);
-      const envelope: Envelope = {
-        v: PROTOCOL_VERSION,
-        type: 'PROPOSAL_CREATE',
-        id: randomUUID(),
-        ts: Date.now(),
-        payload: {
-          id: opts.id,
-          description: opts.description,
-          options: opts.options,
-          votingMethod: opts.votingMethod ?? 'majority',
-          deadline: opts.deadline,
-        },
-      };
-
-      const ok = (client as any).send?.(envelope) ?? false;
-      return boolResult(ok, 'create proposal');
-    },
-
-    async vote(opts) {
-      await ensureReady(client);
-      const envelope: Envelope = {
-        v: PROTOCOL_VERSION,
-        type: 'VOTE',
-        id: randomUUID(),
-        ts: Date.now(),
-        payload: {
-          proposalId: opts.proposalId,
-          vote: opts.vote,
-          reason: opts.reason,
-        },
-      };
-
-      const ok = (client as any).send?.(envelope) ?? false;
-      return boolResult(ok, 'vote');
     },
 
     async spawn(options) {

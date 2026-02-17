@@ -15,7 +15,7 @@
  */
 
 import { RelayClient } from '@agent-relay/sdk';
-import { ContinuityManager, resetContinuityManager } from '@agent-relay/continuity';
+import { ContinuityManager, resetContinuityManager } from '@agent-relay/hooks';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { rmSync, existsSync } from 'fs';

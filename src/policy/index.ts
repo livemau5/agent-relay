@@ -1,4 +1,4 @@
 /**
- * @deprecated Import from '@agent-relay/policy' instead.
+ * @deprecated Import from '@agent-relay/config' instead.
  */
-export * from '@agent-relay/policy';
+export * from '@agent-relay/config';

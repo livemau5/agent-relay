@@ -92,8 +92,8 @@ async function loadPromptFile(
     const content = await fs.readFile(promptPath, 'utf-8');
     promptCache.set(cacheKey, content);
     return content;
-  } catch (err: any) {
-    if (err.code !== 'ENOENT') {
+  } catch (err: unknown) {
+    if (err instanceof Error && (err as NodeJS.ErrnoException).code !== 'ENOENT') {
       console.warn(`[prompt-composer] Failed to load ${filename}:`, err.message);
     }
     return undefined;
@@ -195,8 +195,8 @@ export async function getAvailableRoles(projectRoot: string): Promise<AgentRole[
     if (files.includes('reviewer-criteria.md')) {
       available.push('reviewer', 'shadow');
     }
-  } catch (err: any) {
-    if (err.code !== 'ENOENT') {
+  } catch (err: unknown) {
+    if (err instanceof Error && (err as NodeJS.ErrnoException).code !== 'ENOENT') {
       console.warn('[prompt-composer] Failed to list roles:', err.message);
     }
   }

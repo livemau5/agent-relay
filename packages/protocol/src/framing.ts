@@ -35,10 +35,11 @@ export async function initMessagePack(): Promise<boolean> {
   if (msgpack) return true;
 
   try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const mod = await import('@msgpack/msgpack' as any) as any;
-    const encode = mod.encode || mod.default?.encode;
-    const decode = mod.decode || mod.default?.decode;
+    const msgpackPath = '@msgpack/msgpack';
+    const mod = await import(/* webpackIgnore: true */ msgpackPath) as Record<string, unknown>;
+    const defaultExport = mod.default as Record<string, unknown> | undefined;
+    const encode = (mod.encode || defaultExport?.encode) as ((obj: unknown) => Uint8Array) | undefined;
+    const decode = (mod.decode || defaultExport?.decode) as ((buf: Uint8Array) => unknown) | undefined;
     if (encode && decode) {
       msgpack = { encode, decode };
       return true;

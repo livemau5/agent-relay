@@ -46,11 +46,6 @@
       "import": "./dist/cli-auth-config.js",
       "default": "./dist/cli-auth-config.js"
     },
-    "./cloud-config": {
-      "types": "./dist/cloud-config.d.ts",
-      "import": "./dist/cloud-config.js",
-      "default": "./dist/cloud-config.js"
-    },
     "./project-namespace": {
       "types": "./dist/project-namespace.d.ts",
       "import": "./dist/project-namespace.js",
@@ -70,6 +65,16 @@
       "types": "./dist/relay-file-writer.d.ts",
       "import": "./dist/relay-file-writer.js",
       "default": "./dist/relay-file-writer.js"
+    },
+    "./agent-policy": {
+      "types": "./dist/agent-policy.d.ts",
+      "import": "./dist/agent-policy.js",
+      "default": "./dist/agent-policy.js"
+    },
+    "./cloud-policy-fetcher": {
+      "types": "./dist/cloud-policy-fetcher.d.ts",
+      "import": "./dist/cloud-policy-fetcher.js",
+      "default": "./dist/cloud-policy-fetcher.js"
     }
   },
   "files": [

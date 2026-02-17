@@ -22,7 +22,7 @@ import {
   detectErrors,
   getCompactTrailInstructions,
   type PDEROPhase,
-} from '@agent-relay/trajectory';
+} from './trajectory-integration.js';
 
 /**
  * Options for trajectory hooks

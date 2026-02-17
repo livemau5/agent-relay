@@ -21,9 +21,8 @@ import {
   PROTOCOL_VERSION,
 } from '@agent-relay/protocol/types';
 import { AgentSpawner, type CloudPersistenceHandler, type OnAgentDeathCallback } from '@agent-relay/bridge';
-import type { CloudPolicyFetcher } from '@agent-relay/policy';
+import type { CloudPolicyFetcher } from '@agent-relay/config';
 import type { Connection } from './connection.js';
-import { track, type ActionSource } from '@agent-relay/telemetry';
 
 export interface SpawnManagerConfig {
   /** Project root directory */
@@ -36,7 +35,7 @@ export interface SpawnManagerConfig {
   policyFetcher?: CloudPolicyFetcher;
   /** Callback when an agent dies unexpectedly */
   onAgentDeath?: OnAgentDeathCallback;
-  /** Callback when an agent is spawned (for telemetry tracking) */
+  /** Callback when an agent is spawned */
   onAgentSpawn?: () => void;
   /** Callback to mark an agent as spawning (before HELLO completes) */
   onMarkSpawning?: (agentName: string) => void;
@@ -129,16 +128,6 @@ export class SpawnManager {
         this.spawnTimes.set(payload.name, Date.now());
         this.agentClis.set(payload.name, payload.cli);
 
-        // Determine spawn source
-        const spawnSource: ActionSource = spawnerName ? 'agent' : 'protocol';
-
-        track('agent_spawn', {
-          cli: payload.cli,
-          spawn_source: spawnSource,
-          has_task: !!payload.task,
-          is_shadow: !!payload.shadowOf,
-        });
-
         // Notify daemon to increment spawn count
         this.onAgentSpawn?.();
       }
@@ -196,16 +185,6 @@ export class SpawnManager {
         const lifetimeSeconds = spawnTime
           ? Math.floor((Date.now() - spawnTime) / 1000)
           : 0;
-
-        // Determine release source
-        const releaseSource: ActionSource = requester ? 'agent' : 'protocol';
-
-        track('agent_release', {
-          cli,
-          release_reason: 'explicit',
-          lifetime_seconds: lifetimeSeconds,
-          release_source: releaseSource,
-        });
 
         // Clean up tracking data
         this.spawnTimes.delete(payload.name);

@@ -91,9 +91,9 @@ export class WebSocketTransport implements Transport {
     // Node.js environment - try to load 'ws' package
     try {
       // Dynamic import of 'ws' for Node.js
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const wsModule = await import('ws' as any) as any;
-      const impl = wsModule.default || wsModule.WebSocket || wsModule;
+      const wsModulePath = 'ws';
+      const wsModule = await import(/* webpackIgnore: true */ wsModulePath) as Record<string, unknown>;
+      const impl = (wsModule.default || wsModule.WebSocket || wsModule) as unknown;
       if (!impl) {
         throw new Error('ws module loaded but WebSocket constructor not found');
       }

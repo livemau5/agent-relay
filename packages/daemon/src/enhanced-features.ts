@@ -6,7 +6,6 @@
  * - Agent authentication with signing
  * - Dead Letter Queue
  * - Context compaction
- * - Consensus mechanism
  *
  * This module provides a unified interface for integrating
  * these features into the existing daemon and router.
@@ -53,19 +52,7 @@ import {
   type Message,
   type CompactionConfig,
   type CompactionResult,
-} from '@agent-relay/memory';
-
-import type { VoteValue } from '@agent-relay/protocol';
-import {
-  ConsensusEngine,
-  createConsensusEngine,
-  formatProposalMessage,
-  parseVoteCommand,
-  formatResultMessage,
-  type Proposal,
-  type ConsensusResult,
-  type ConsensusConfig,
-} from './consensus.js';
+} from '@agent-relay/utils';
 
 // =============================================================================
 // Types
@@ -93,9 +80,6 @@ export interface EnhancedFeaturesConfig {
 
   /** Context compaction configuration */
   compaction?: Partial<CompactionConfig>;
-
-  /** Consensus configuration */
-  consensus?: Partial<ConsensusConfig>;
 }
 
 export interface EnhancedFeatures {
@@ -116,9 +100,6 @@ export interface EnhancedFeatures {
 
   /** Context compactor */
   compaction: ContextCompactor;
-
-  /** Consensus engine */
-  consensus: ConsensusEngine;
 
   /** Cleanup function */
   cleanup: () => Promise<void>;
@@ -159,8 +140,8 @@ export async function initEnhancedFeatures(
   if (dlqConfig.type === 'postgres' && dlqConfig.postgres) {
     dlq = new PostgresDLQAdapter(dlqConfig.postgres);
   } else if (dlqConfig.type === 'sqlite' && dlqConfig.sqlite) {
-    // Cast to any - actual type checking happens in SQLiteDLQAdapter
-    dlq = new SQLiteDLQAdapter(dlqConfig.sqlite as any);
+    // Cast through unknown to BetterSqlite3Database - actual type checking happens in SQLiteDLQAdapter
+    dlq = new SQLiteDLQAdapter(dlqConfig.sqlite as import('better-sqlite3').Database);
   } else if (dlqConfig.type === 'memory' || (!dlqConfig.sqlite && !dlqConfig.postgres)) {
     dlq = new InMemoryDLQAdapter();
   } else {
@@ -171,13 +152,9 @@ export async function initEnhancedFeatures(
   // Initialize context compaction
   const compaction = createContextCompactor(config.compaction);
 
-  // Initialize consensus
-  const consensus = createConsensusEngine(config.consensus);
-
   // Cleanup function
   const cleanup = async () => {
     await dlq.close();
-    consensus.cleanup();
   };
 
   return {
@@ -185,7 +162,6 @@ export async function initEnhancedFeatures(
     signing,
     dlq,
     compaction,
-    consensus,
     cleanup,
   };
 }
@@ -280,39 +256,6 @@ export function verifyEnvelope(
 }
 
 // =============================================================================
-// Consensus Integration Helpers
-// =============================================================================
-
-/**
- * Process a potential vote command from a relay message.
- */
-export function processVoteMessage(
-  consensus: ConsensusEngine,
-  from: string,
-  body: string
-): { processed: boolean; result?: ReturnType<ConsensusEngine['vote']> } {
-  const vote = parseVoteCommand(body);
-  if (!vote) {
-    return { processed: false };
-  }
-
-  const result = consensus.vote(vote.proposalId, from, vote.value, vote.reason);
-  return { processed: true, result };
-}
-
-/**
- * Create a proposal and format it for broadcast.
- */
-export function createAndBroadcastProposal(
-  consensus: ConsensusEngine,
-  options: Parameters<ConsensusEngine['createProposal']>[0]
-): { proposal: Proposal; message: string } {
-  const proposal = consensus.createProposal(options);
-  const message = formatProposalMessage(proposal);
-  return { proposal, message };
-}
-
-// =============================================================================
 // Context Management Helpers
 // =============================================================================
 
@@ -376,15 +319,4 @@ export {
   type Message,
   type CompactionConfig,
   type CompactionResult,
-
-  // Consensus
-  ConsensusEngine,
-  createConsensusEngine,
-  formatProposalMessage,
-  parseVoteCommand,
-  formatResultMessage,
-  type Proposal,
-  type ConsensusResult,
-  type ConsensusConfig,
-  type VoteValue,
 };

@@ -86,9 +86,8 @@ export async function createRelay(config: RelayConfig = {}): Promise<Relay> {
     // Dynamic import using variable to prevent TypeScript from resolving the module
     // This avoids circular dependency: sdk -> daemon -> bridge -> mcp -> sdk
     const daemonModulePath = '@agent-relay/daemon';
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const daemonModule: any = await import(/* webpackIgnore: true */ daemonModulePath);
-    Daemon = daemonModule.Daemon;
+    const daemonModule = await import(/* webpackIgnore: true */ daemonModulePath) as Record<string, unknown>;
+    Daemon = daemonModule.Daemon as typeof Daemon;
   } catch {
     throw new Error(
       'To use standalone relay, install @agent-relay/daemon:\n' +
@@ -176,7 +175,7 @@ export async function createPair(
     [name2]: client2,
     relay,
     stop: () => relay.stop(),
-  } as any;
+  } as ReturnType<typeof createPair> extends Promise<infer R> ? R : never;
 }
 
 // Re-export client for convenience

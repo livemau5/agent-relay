@@ -18,7 +18,6 @@
 
 import { spawn, ChildProcess } from 'node:child_process';
 import { createConnection, Socket } from 'node:net';
-import { createHash } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import { homedir, freemem, totalmem } from 'node:os';
 import { execSync } from 'node:child_process';
@@ -45,7 +44,7 @@ import { fileURLToPath } from 'node:url';
 // Get the directory where this module is located
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-import { BaseWrapper, type BaseWrapperConfig } from './base-wrapper.js';
+import { BaseWrapper } from './base-wrapper.js';
 import { parseSummaryWithDetails, parseSessionEndFromOutput } from './parser.js';
 import type { SendPayload, SendMeta, Envelope } from '@agent-relay/protocol/types';
 import type { ChannelMessagePayload } from '@agent-relay/protocol/channels';
@@ -65,199 +64,29 @@ import {
   getCgroupManager,
   type CgroupManager,
 } from '@agent-relay/resiliency';
+import {
+  MAX_SOCKET_PATH_LENGTH,
+  MAX_OUTPUT_BUFFER_SIZE,
+  ACTIVITY_VERIFICATION,
+  hashWorkspaceId,
+  type InjectRequest,
+  type StatusRequest,
+  type ShutdownRequest,
+  type SendEnterRequest,
+  type RelayPtyRequest,
+  type InjectResultResponse,
+  type StatusResponse,
+  type BackpressureResponse,
+  type ErrorResponse,
+  type ShutdownAckResponse,
+  type SendEnterResultResponse,
+  type RelayPtyResponse,
+  type RelayPtyOrchestratorConfig,
+  type RelayPtyOrchestratorEvents,
+} from './relay-pty-types.js';
+export type { RelayPtyOrchestratorConfig, RelayPtyOrchestratorEvents, StatusResponse } from './relay-pty-types.js';
 
-// ============================================================================
-// Types for relay-pty socket protocol
-// ============================================================================
-
-const MAX_SOCKET_PATH_LENGTH = 107;
-
-/**
- * Maximum size for output buffers (rawBuffer, outputBuffer) in bytes.
- * Prevents RangeError: Invalid string length when agents produce lots of output.
- * Set to 10MB - enough to capture context but won't exhaust memory.
- */
-const MAX_OUTPUT_BUFFER_SIZE = 10 * 1024 * 1024; // 10MB
-
-// ============================================================================
-// Activity Verification Constants
-// ============================================================================
-
-/**
- * Activity patterns used to verify that a CLI has received and started processing
- * an injected task. These patterns work across Claude Code, Codex, and Droid/Gemini.
- *
- * The problem we're solving: Rust confirms "delivered to PTY" but that doesn't mean
- * the CLI processed it. The T-003 failure showed the CLI wasn't ready when input arrived.
- *
- * @see https://github.com/your-org/relay/issues/XXX for the original investigation
- */
-const ACTIVITY_VERIFICATION = {
-  /** Time to wait for activity patterns after injection (ms) */
-  TIMEOUT_MS: 5000,
-  /** How often to check for activity patterns (ms) */
-  POLL_INTERVAL_MS: 200,
-  /** Maximum retries when no activity is detected */
-  MAX_RETRIES: 3,
-  /** Delay between retries (ms) */
-  RETRY_DELAY_MS: 500,
-
-  /**
-   * Patterns indicating the task was received and displayed.
-   * These are the primary verification patterns.
-   */
-  TASK_RECEIVED_PATTERNS: [
-    /\[Pasted text #\d+/,              // Claude Code shows "[Pasted text #1 +95 lines]"
-    /› Relay message from/,             // Codex shows "› Relay message from"
-    /Relay message from \w+ \[[\w-]+\]/, // Droid/Gemini shows "Relay message from Agent [id]:"
-  ],
-
-  /**
-   * Patterns indicating the CLI is thinking/processing.
-   * Secondary verification - proves the CLI is active.
-   */
-  THINKING_PATTERNS: [
-    /\(.*esc to (?:interrupt|stop)\)/i,  // All CLIs: "(esc to interrupt)" or "(Press ESC to stop)"
-    /[✻✶✳✢·✽⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/,               // Spinner characters (Claude + Droid)
-    /Thinking\.\.\./,                    // Droid: "Thinking..."
-    /Working/,                           // Codex: "Working"
-    /Forming|Noodling|Manifesting/i,     // Claude Code thinking states
-  ],
-
-  /**
-   * Patterns indicating tool execution started.
-   * Tertiary verification - proves the CLI is working.
-   */
-  TOOL_EXECUTION_PATTERNS: [
-    /⏺\s*(Bash|Read|Write|Edit|Glob|Grep|Task|WebFetch)/, // Claude Code tool markers
-    /•\s*Running/,                       // Codex: "• Running: command"
-  ],
-} as const;
-
-function hashWorkspaceId(workspaceId: string): string {
-  return createHash('sha256').update(workspaceId).digest('hex').slice(0, 12);
-}
-
-/**
- * Request types sent to relay-pty socket
- */
-interface InjectRequest {
-  type: 'inject';
-  id: string;
-  from: string;
-  body: string;
-  priority: number;
-}
-
-interface StatusRequest {
-  type: 'status';
-}
-
-interface ShutdownRequest {
-  type: 'shutdown';
-}
-
-/**
- * Send just Enter key (for stuck input recovery)
- * Used when message was written to PTY but Enter wasn't processed
- */
-interface SendEnterRequest {
-  type: 'send_enter';
-  /** Message ID this is for (for tracking) */
-  id: string;
-}
-
-type RelayPtyRequest = InjectRequest | StatusRequest | ShutdownRequest | SendEnterRequest;
-
-/**
- * Response types received from relay-pty socket
- */
-interface InjectResultResponse {
-  type: 'inject_result';
-  id: string;
-  status: 'queued' | 'injecting' | 'delivered' | 'failed';
-  timestamp: number;
-  error?: string;
-}
-
-interface StatusResponse {
-  type: 'status';
-  agent_idle: boolean;
-  queue_length: number;
-  cursor_position?: [number, number];
-  last_output_ms: number;
-}
-
-interface BackpressureResponse {
-  type: 'backpressure';
-  queue_length: number;
-  accept: boolean;
-}
-
-interface ErrorResponse {
-  type: 'error';
-  message: string;
-}
-
-interface ShutdownAckResponse {
-  type: 'shutdown_ack';
-}
-
-/**
- * Response for SendEnter request (stuck input recovery)
- */
-interface SendEnterResultResponse {
-  type: 'send_enter_result';
-  /** Message ID this is for */
-  id: string;
-  /** Whether Enter was sent successfully */
-  success: boolean;
-  /** Unix timestamp in milliseconds */
-  timestamp: number;
-}
-
-type RelayPtyResponse =
-  | InjectResultResponse
-  | StatusResponse
-  | BackpressureResponse
-  | ErrorResponse
-  | ShutdownAckResponse
-  | SendEnterResultResponse;
-
-/**
- * Configuration for RelayPtyOrchestrator
- */
-export interface RelayPtyOrchestratorConfig extends BaseWrapperConfig {
-  /** Path to relay-pty binary (default: searches PATH and ./relay-pty/target/release) */
-  relayPtyPath?: string;
-  /** Socket connect timeout in ms (default: 5000) */
-  socketConnectTimeoutMs?: number;
-  /** Socket reconnect attempts (default: 3) */
-  socketReconnectAttempts?: number;
-  /** Callback when agent exits */
-  onExit?: (code: number) => void;
-  /** Callback when injection fails after retries */
-  onInjectionFailed?: (messageId: string, error: string) => void;
-  /** Enable debug logging (default: false) */
-  debug?: boolean;
-  /** Force headless mode (use pipes instead of inheriting TTY) */
-  headless?: boolean;
-  /** CPU limit percentage per agent (1-100 per core, e.g., 50 = 50% of one core). Requires cgroups v2. */
-  cpuLimitPercent?: number;
-}
-
-/**
- * Events emitted by RelayPtyOrchestrator
- */
-export interface RelayPtyOrchestratorEvents {
-  output: (data: string) => void;
-  exit: (code: number) => void;
-  error: (error: Error) => void;
-  'injection-failed': (event: { messageId: string; from: string; error: string }) => void;
-  'backpressure': (event: { queueLength: number; accept: boolean }) => void;
-  'summary': (event: { agentName: string; summary: unknown }) => void;
-  'session-end': (event: { agentName: string; marker: unknown }) => void;
-}
+// Types, constants, and protocol definitions are in ./relay-pty-types.ts
 
 /**
  * Orchestrator for relay-pty Rust binary
@@ -535,8 +364,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
         mkdirSync(socketDir, { recursive: true });
         this.log(` Created socket directory: ${socketDir}`);
       }
-    } catch (err: any) {
-      this.logError(` Failed to create socket directory: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logError(` Failed to create socket directory: ${msg}`);
     }
 
     // Clean up any stale socket from previous crashed process
@@ -545,8 +375,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
         this.log(` Removing stale socket: ${this.socketPath}`);
         unlinkSync(this.socketPath);
       }
-    } catch (err: any) {
-      this.logError(` Failed to clean up socket: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logError(` Failed to clean up socket: ${msg}`);
     }
 
     // Set up outbox directory structure
@@ -610,16 +441,17 @@ export class RelayPtyOrchestrator extends BaseWrapper {
               try {
                 lstatSync(linkPath);
                 throw new Error(`Failed to remove existing directory: ${linkPath}`);
-              } catch (err: any) {
-                if (err.code !== 'ENOENT') {
+              } catch (err: unknown) {
+                if (err instanceof Error && (err as NodeJS.ErrnoException).code !== 'ENOENT') {
                   throw err; // Re-throw if it's not a "doesn't exist" error
                 }
                 // Path successfully removed
               }
             }
-          } catch (err: any) {
+          } catch (err: unknown) {
             // Log cleanup errors instead of silently ignoring them
-            this.logError(` Failed to clean up existing path ${linkPath}: ${err.message}`);
+            const msg = err instanceof Error ? err.message : String(err);
+            this.logError(` Failed to clean up existing path ${linkPath}: ${msg}`);
             throw err; // Re-throw to prevent symlink creation on failed cleanup
           }
         }
@@ -640,8 +472,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
             throw new Error(`Symlink points to wrong target: expected ${targetPath}, got ${verifyTarget}`);
           }
           this.log(` Created symlink: ${linkPath} -> ${targetPath}`);
-        } catch (err: any) {
-          this.logError(` Failed to create symlink ${linkPath} -> ${targetPath}: ${err.message}`);
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.logError(` Failed to create symlink ${linkPath} -> ${targetPath}: ${msg}`);
           throw err;
         }
       };
@@ -664,8 +497,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
       if (!this._workspaceId && this._legacyOutboxPath !== this._outboxPath) {
         createSymlinkSafe(this._legacyOutboxPath, this._outboxPath);
       }
-    } catch (err: any) {
-      this.logError(` Failed to set up outbox: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logError(` Failed to set up outbox: ${msg}`);
     }
 
     // Write MCP identity file so MCP servers can discover their agent name
@@ -684,8 +518,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
       // Also write a simple identity file (for single-agent scenarios)
       const simpleIdentityPath = join(identityDir, 'mcp-identity');
       writeFileSync(simpleIdentityPath, this.config.name, 'utf-8');
-    } catch (err: any) {
-      this.logError(` Failed to write MCP identity file: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logError(` Failed to write MCP identity file: ${msg}`);
     }
 
     // Find relay-pty binary
@@ -696,8 +531,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
 
     try {
       accessSync(binaryPath, fsConstants.X_OK);
-    } catch (err: any) {
-      throw new Error(`relay-pty binary not executable at ${binaryPath}: ${err?.message ?? 'permission denied'}. Build with: cd relay-pty && cargo build --release, or ensure the binary has execute permissions.`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'permission denied';
+      throw new Error(`relay-pty binary not executable at ${binaryPath}: ${msg}. Build with: cd relay-pty && cargo build --release, or ensure the binary has execute permissions.`);
     }
 
     this.log(` Using binary: ${binaryPath}`);
@@ -714,8 +550,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
     try {
       await this.client.connect();
       this.log(` Relay daemon connected`);
-    } catch (err: any) {
-      this.logError(` Relay connect failed: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logError(` Relay connect failed: ${msg}`);
     }
 
     this.running = true;
@@ -785,8 +622,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
       try {
         await this.continuity.autoSave(this.config.name, 'session_end', this.sessionEndData);
         this.log(` Continuity auto-saved`);
-      } catch (err: any) {
-        this.logError(`Continuity auto-save failed: ${err.message}`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logError(`Continuity auto-save failed: ${msg}`);
       }
     }
 
@@ -830,8 +668,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
         unlinkSync(this.socketPath);
         this.log(` Cleaned up socket: ${this.socketPath}`);
       }
-    } catch (err: any) {
-      this.logError(` Failed to clean up socket: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logError(` Failed to clean up socket: ${msg}`);
     }
 
     // Clean up mcp-identity file for this process
@@ -842,8 +681,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
         unlinkSync(identityPath);
         this.log(` Cleaned up identity file: ${identityPath}`);
       }
-    } catch (err: any) {
-      this.logError(` Failed to clean up identity file: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logError(` Failed to clean up identity file: ${msg}`);
     }
 
     this.log(` Stopped`);
@@ -989,7 +829,7 @@ export class RelayPtyOrchestrator extends BaseWrapper {
 
       // Broadcast crash notification if not a graceful stop
       if (!this.isGracefulStop && this.client.state === 'READY') {
-        const canBroadcast = typeof (this.client as any).broadcast === 'function';
+        const canBroadcast = typeof (this.client as unknown as Record<string, unknown>).broadcast === 'function';
         const isNormalExit = exitCode === 0;
         const wasKilled = signal === 'SIGKILL' || signal === 'SIGTERM' || exitCode === 137;
 
@@ -1357,8 +1197,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
       } else {
         this.log(`Continuity command ${command.type} completed (no response)`);
       }
-    } catch (err: any) {
-      this.logError(`Continuity command failed: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logError(`Continuity command failed: ${msg}`);
     }
   }
 
@@ -1413,8 +1254,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
         }
         // Always return if daemon responded - only fall through on transport errors
         return;
-      } catch (err: any) {
-        this.logError(`Daemon spawn transport error: ${err.message}`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logError(`Daemon spawn transport error: ${msg}`);
       }
     }
 
@@ -1425,8 +1267,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
         await this.spawnViaDashboardApi(name, cli, task, cwd);
         this.log(`SPAWN SUCCESS: ${name} via dashboard API`);
         return;
-      } catch (err: any) {
-        this.logError(`Dashboard spawn failed: ${err.message}`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logError(`Dashboard spawn failed: ${msg}`);
       }
     }
 
@@ -1474,8 +1317,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
         this.logError(`Daemon release rejected: ${result.error}`);
         // Always return if daemon responded - only fall through on transport errors
         return;
-      } catch (err: any) {
-        this.logError(`Daemon release transport error: ${err.message}`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logError(`Daemon release transport error: ${msg}`);
       }
     }
 
@@ -1484,8 +1328,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
       try {
         await this.releaseViaDashboardApi(name);
         return;
-      } catch (err: any) {
-        this.logError(`Dashboard release failed: ${err.message}`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logError(`Dashboard release failed: ${msg}`);
       }
     }
 
@@ -1543,9 +1388,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
       if (result.success === false) {
         throw new Error(result.error || 'Spawn failed without specific error');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       // Enhance error with context
-      if (err.code === 'ECONNREFUSED') {
+      if (err instanceof Error && (err as NodeJS.ErrnoException).code === 'ECONNREFUSED') {
         throw new Error(`Dashboard not reachable at ${url} (connection refused)`);
       }
       throw err;
@@ -1619,8 +1464,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
         await this.attemptSocketConnection(timeout);
         this.log(` Socket connected`);
         return;
-      } catch (err: any) {
-        this.logError(` Socket connect attempt ${attempt}/${maxAttempts} failed: ${err.message}`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logError(` Socket connect attempt ${attempt}/${maxAttempts} failed: ${msg}`);
         if (attempt < maxAttempts) {
           await sleep(1000 * attempt); // Exponential backoff
         }
@@ -1780,8 +1626,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
           this.log(` Processing ${this.messageQueue.length} queued messages after reconnect`);
           this.processMessageQueue();
         }
-      } catch (err: any) {
-        this.logError(` Socket reconnect attempt ${this.socketReconnectAttempt} failed: ${err.message}`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logError(` Socket reconnect attempt ${this.socketReconnectAttempt} failed: ${msg}`);
         // Schedule another attempt
         this.scheduleSocketReconnect();
       }
@@ -1847,8 +1694,9 @@ export class RelayPtyOrchestrator extends BaseWrapper {
           this.log(` Received send_enter_result (deprecated)`);
           break;
       }
-    } catch (err: any) {
-      this.logError(` Failed to parse socket response: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logError(` Failed to parse socket response: ${msg}`);
     }
   }
 
@@ -2061,14 +1909,15 @@ export class RelayPtyOrchestrator extends BaseWrapper {
         this.throttle.recordSuccess();
         this.sendSyncAck(msg.messageId, msg.sync, 'OK');
       }
-    } catch (err: any) {
-      this.logError(` Injection error: ${err.message}`);
+    } catch (err: unknown) {
+      const msg2 = err instanceof Error ? err.message : String(err);
+      this.logError(` Injection error: ${msg2}`);
       // Track metrics for exceptions (not handled by handleInjectResult)
       this.injectionMetrics.failed++;
       this.injectionMetrics.total++;
       // Record failure for adaptive throttling
       this.throttle.recordFailure();
-      this.sendSyncAck(msg.messageId, msg.sync, 'ERROR', { error: err.message });
+      this.sendSyncAck(msg.messageId, msg.sync, 'ERROR', { error: msg2 });
     } finally {
       this.isInjecting = false;
       this.injectionStartTime = 0;
@@ -2197,9 +2046,10 @@ export class RelayPtyOrchestrator extends BaseWrapper {
       // Don't keep process alive just for protocol monitoring
       this.protocolWatcher.unref?.();
       this.log(` Protocol monitor started on ${parentDir}`);
-    } catch (err: any) {
+    } catch (err: unknown) {
       // Don't fail start() if protocol monitoring fails
-      this.logError(` Failed to start protocol monitor: ${err.message}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logError(` Failed to start protocol monitor: ${msg}`);
     }
 
     // Also do an initial scan for existing issues
@@ -2981,8 +2831,9 @@ Then output: \`->relay-file:spawn\`
       try {
         await this.write(task + '\n');
         return true;
-      } catch (err: any) {
-        this.logError(` Stdin write fallback failed: ${err.message}`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logError(` Stdin write fallback failed: ${msg}`);
         return false;
       }
     }

@@ -60,7 +60,7 @@ vi.mock('./client.js', () => ({
 }));
 
 // Mock continuity
-vi.mock('@agent-relay/continuity', () => ({
+vi.mock('@agent-relay/hooks', () => ({
   getContinuityManager: vi.fn(() => null),
   parseContinuityCommand: vi.fn(),
   hasContinuityCommand: vi.fn(() => false),
@@ -813,7 +813,7 @@ describe('RelayPtyOrchestrator', () => {
       };
 
       // Update the mock to return our manager
-      const { getContinuityManager } = await import('@agent-relay/continuity');
+      const { getContinuityManager } = await import('@agent-relay/hooks');
       (getContinuityManager as any).mockReturnValue(mockContinuityManager);
     });
 

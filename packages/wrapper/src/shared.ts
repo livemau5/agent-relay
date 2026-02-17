@@ -596,8 +596,8 @@ export async function injectWithRetry(
       await callbacks.performInjection(injection);
       metrics.successFirstTry++;
       return { success: true, attempts: 1 };
-    } catch (err: any) {
-      callbacks.logError(`Injection error: ${err?.message || err}`);
+    } catch (err: unknown) {
+      callbacks.logError(`Injection error: ${err instanceof Error ? err.message : String(err)}`);
       metrics.failed++;
       return { success: false, attempts: 1 };
     }
@@ -641,8 +641,8 @@ export async function injectWithRetry(
       if (attempt < INJECTION_CONSTANTS.MAX_RETRIES - 1) {
         await sleep(INJECTION_CONSTANTS.RETRY_BACKOFF_MS * (attempt + 1));
       }
-    } catch (err: any) {
-      callbacks.logError(`Injection error on attempt ${attempt + 1}: ${err?.message || err}`);
+    } catch (err: unknown) {
+      callbacks.logError(`Injection error on attempt ${attempt + 1}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

@@ -137,17 +137,6 @@ export {
 } from './relay-shadow.js';
 
 export {
-  relayProposalTool,
-  relayProposalSchema,
-  handleRelayProposal,
-  type RelayProposalInput,
-  relayVoteTool,
-  relayVoteSchema,
-  handleRelayVote,
-  type RelayVoteInput,
-} from './relay-consensus.js';
-
-export {
   relayQueryMessagesTool,
   relayQueryMessagesSchema,
   handleRelayQueryMessages,

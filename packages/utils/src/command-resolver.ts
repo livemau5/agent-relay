@@ -35,9 +35,10 @@ export function resolveCommand(command: string): string {
       // This fixes posix_spawnp issues with symlinked binaries
       return resolveSymlinks(resolvedPath);
     }
-  } catch (err: any) {
+  } catch (err: unknown) {
     // Command not found in PATH - log for debugging
-    console.warn(`[command-resolver] 'which ${command}' failed:`, err.message?.split('\n')[0] || 'unknown error');
+    const msg = err instanceof Error ? err.message.split('\n')[0] : 'unknown error';
+    console.warn(`[command-resolver] 'which ${command}' failed:`, msg);
   }
 
   // Return original command - spawn will fail with a clearer error
@@ -56,11 +57,12 @@ function resolveSymlinks(filePath: string): string {
       console.log(`[command-resolver] Resolved symlink: ${filePath} -> ${resolved}`);
     }
     return resolved;
-  } catch (err: any) {
+  } catch (err: unknown) {
     // If realpath fails, return original (spawn will give clearer error)
     // Only warn in debug mode - this is common and not actionable
     if (process.env.DEBUG_SPAWN === '1') {
-      console.warn(`[command-resolver] realpath failed for ${filePath}:`, err.message);
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[command-resolver] realpath failed for ${filePath}:`, msg);
     }
     return filePath;
   }

@@ -245,8 +245,9 @@ export class RelayFileWriter {
 
     try {
       await this.createSymlinkSafe(legacyPath, this.paths.agentOutbox);
-    } catch (err: any) {
-      console.error(`[relay-file-writer] Failed to setup workspace symlinks: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[relay-file-writer] Failed to setup workspace symlinks: ${msg}`);
     }
   }
 
@@ -268,8 +269,8 @@ export class RelayFileWriter {
       } else if (stats.isDirectory()) {
         await fs.promises.rm(linkPath, { recursive: true, force: true });
       }
-    } catch (err: any) {
-      if (err.code !== 'ENOENT') {
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw err;
       }
       // Path doesn't exist - proceed to create symlink
@@ -357,8 +358,8 @@ export class RelayFileWriter {
     const filePath = path.join(this.paths.agentOutbox, messageType);
     try {
       return await fs.promises.readFile(filePath, 'utf-8');
-    } catch (err: any) {
-      if (err.code === 'ENOENT') {
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         return null;
       }
       throw err;
@@ -376,8 +377,8 @@ export class RelayFileWriter {
     try {
       await fs.promises.unlink(filePath);
       return true;
-    } catch (err: any) {
-      if (err.code === 'ENOENT') {
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         return false;
       }
       throw err;
@@ -393,8 +394,8 @@ export class RelayFileWriter {
     try {
       const entries = await fs.promises.readdir(this.paths.agentOutbox);
       return entries.filter(e => !e.startsWith('.'));
-    } catch (err: any) {
-      if (err.code === 'ENOENT') {
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         return [];
       }
       throw err;
@@ -429,8 +430,8 @@ export class RelayFileWriter {
     try {
       const content = await fs.promises.readFile(filePath, 'utf-8');
       return parse ? JSON.parse(content) as T : content as T;
-    } catch (err: any) {
-      if (err.code === 'ENOENT') {
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         return null;
       }
       throw err;
@@ -446,8 +447,8 @@ export class RelayFileWriter {
       for (const entry of entries) {
         await fs.promises.unlink(path.join(this.paths.agentOutbox, entry));
       }
-    } catch (err: any) {
-      if (err.code !== 'ENOENT') {
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw err;
       }
     }

@@ -101,8 +101,9 @@ export class CgroupManager extends EventEmitter {
       // Ensure base directory exists
       try {
         await this.ensureBaseCgroup();
-      } catch (err: any) {
-        console.warn(`[cgroup-manager] Failed to create base cgroup: ${err.message}`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[cgroup-manager] Failed to create base cgroup: ${msg}`);
         this.available = false;
       }
     }
@@ -130,8 +131,9 @@ export class CgroupManager extends EventEmitter {
         console.info('[cgroup-manager] CPU controller not available in cgroups');
         return false;
       }
-    } catch (err: any) {
-      console.info(`[cgroup-manager] Cannot read cgroup controllers: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.info(`[cgroup-manager] Cannot read cgroup controllers: ${msg}`);
       return false;
     }
 
@@ -143,13 +145,14 @@ export class CgroupManager extends EventEmitter {
       rmSync(testPath, { recursive: true, force: true });
       console.info('[cgroup-manager] cgroups v2 available with write access');
       return true;
-    } catch (err: any) {
+    } catch (err: unknown) {
       // Try delegated cgroup path
       if (existsSync(this.cgroupBase)) {
         console.info('[cgroup-manager] Using delegated cgroup at ' + this.cgroupBase);
         return true;
       }
-      console.info(`[cgroup-manager] No write access to cgroups: ${err.message}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      console.info(`[cgroup-manager] No write access to cgroups: ${msg}`);
       return false;
     }
   }
@@ -234,8 +237,9 @@ export class CgroupManager extends EventEmitter {
       console.info(`[cgroup-manager] Created cgroup for ${agentName} with ${cpuPercent}% CPU limit`);
 
       return true;
-    } catch (err: any) {
-      const error = new Error(`Failed to create cgroup for ${agentName}: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const error = new Error(`Failed to create cgroup for ${agentName}: ${msg}`);
       this.emit('error', error);
       console.warn(`[cgroup-manager] ${error.message}`);
       return false;
@@ -269,8 +273,9 @@ export class CgroupManager extends EventEmitter {
       console.info(`[cgroup-manager] Added process ${pid} to cgroup ${agentName}`);
 
       return true;
-    } catch (err: any) {
-      console.warn(`[cgroup-manager] Failed to add process ${pid} to cgroup ${agentName}: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[cgroup-manager] Failed to add process ${pid} to cgroup ${agentName}: ${msg}`);
       return false;
     }
   }
@@ -310,8 +315,9 @@ export class CgroupManager extends EventEmitter {
       console.info(`[cgroup-manager] Removed cgroup for ${agentName}`);
 
       return true;
-    } catch (err: any) {
-      console.warn(`[cgroup-manager] Failed to remove cgroup ${agentName}: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[cgroup-manager] Failed to remove cgroup ${agentName}: ${msg}`);
       return false;
     }
   }
@@ -342,8 +348,9 @@ export class CgroupManager extends EventEmitter {
 
       console.info(`[cgroup-manager] Updated CPU limit for ${agentName} to ${cpuPercent}%`);
       return true;
-    } catch (err: any) {
-      console.warn(`[cgroup-manager] Failed to update CPU limit for ${agentName}: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[cgroup-manager] Failed to update CPU limit for ${agentName}: ${msg}`);
       return false;
     }
   }

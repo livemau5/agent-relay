@@ -34,3 +34,36 @@ export const LOW_LATENCY_CONFIG = {
 
 /** Default Unix socket path for daemon communication */
 export const DEFAULT_SOCKET_PATH = '/tmp/agent-relay.sock';
+
+// ============================================================================
+// Router timing constants
+// ============================================================================
+
+/** Timeout for processing indicator (after delivering a message, agent has this long to respond) */
+export const PROCESSING_TIMEOUT_MS = 30_000;
+
+/** Timeout for spawning agent entries (agent has this long to complete HELLO after spawn) */
+export const SPAWNING_TIMEOUT_MS = 60_000;
+
+/** TTL for recently-disconnected user connections (messages to them are persisted during this window) */
+export const RECENT_USER_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+// ============================================================================
+// Daemon timing constants
+// ============================================================================
+
+/** Interval for broadcasting processing state changes to dashboard */
+export const PROCESSING_STATE_INTERVAL_MS = 500;
+
+/** Default timeout for synchronous (await) messages */
+export const DEFAULT_SYNC_TIMEOUT_MS = 30_000;
+
+/** Heartbeat interval for agent liveness checks in the orchestrator */
+export const HEARTBEAT_INTERVAL_MS = 10_000;
+
+// ============================================================================
+// Storage timing constants
+// ============================================================================
+
+/** Default interval for storage cleanup (expired messages, old sessions) */
+export const DEFAULT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000; // 1 hour

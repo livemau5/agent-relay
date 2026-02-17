@@ -184,6 +184,47 @@ export {
   type OpenCodeWrapperConfig,
 } from './opencode-wrapper.js';
 
+// Agent state persistence
+export {
+  AgentStateManager,
+  parseStateFromOutput,
+  type AgentState,
+} from './agent-state.js';
+
+// Spawner types (Zod schemas for agent spawning and lifecycle)
+export {
+  SpeakOnTriggerSchema,
+  ShadowRolePresetSchema,
+  ShadowModeSchema,
+  PolicySourceSchema,
+  PolicyDecisionSchema,
+  SpawnRequestSchema,
+  SpawnResultSchema,
+  WorkerInfoSchema,
+  PrimaryAgentConfigSchema,
+  ShadowAgentConfigSchema,
+  SpawnWithShadowRequestSchema,
+  SpawnWithShadowResultSchema,
+  ProjectConfigSchema,
+  BridgeConfigSchema,
+  LeadInfoSchema,
+  type SpeakOnTrigger,
+  type ShadowRolePreset,
+  type ShadowMode,
+  type PolicySource,
+  type PolicyDecision,
+  type SpawnRequest,
+  type SpawnResult,
+  type WorkerInfo,
+  type PrimaryAgentConfig,
+  type ShadowAgentConfig,
+  type SpawnWithShadowRequest,
+  type SpawnWithShadowResult,
+  type ProjectConfig,
+  type BridgeConfig,
+  type LeadInfo,
+} from './spawner-types.js';
+
 // Typed event definitions (inspired by opencode's BusEvent pattern)
 export {
   RelayEvent,
